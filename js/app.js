@@ -16,7 +16,7 @@ const RECORD_MS = STEPS * STEP_DUR * 1000; // ~5333ms
 const FRAME_MS = 20; // pitch detection interval
 const VOLUME_THRESHOLD = 0.01; // RMS below this = silence, ignored
 const STABLE_FRAMES = 3; // frames a pitch must hold to count as a note
-const MAX_LAYERS = 4; // hummed layers incl. the original melody
+const MAX_LAYERS = 6; // hummed layers incl. the original melody
 const GROOVES = ["pop", "lofi", "hiphop", "rock", "ballad", "jazz"];
 const DEFAULT_MIX = { melody: -5, chords: -12, bass: -8, drums: -5 }; // dB per track type
 
@@ -439,6 +439,8 @@ async function hum() {
   setRecordingUI(true);
   try {
     const notes = await recordTwoBars();
+    recording = false; // mic is done; don't block other recording (air guitar, layers) while the AI thinks
+    setRecordingUI(false);
     if (notes.length === 0) return;
     if (layers[0]) {
       layers[0].notes = notes; // re-hum keeps the chosen instrument
@@ -453,6 +455,7 @@ async function hum() {
       };
       trackInstr.melody = layers[0].instrument;
     }
+    syncLayerToSections(layers[0]);
     updateCardInfo("melody");
     status(`Got ${notes.length} notes. Playing them back while the AI works…`);
     setStage("ai");
@@ -484,6 +487,8 @@ async function addLayer() {
   setRecordingUI(true);
   try {
     const notes = await recordTwoBars();
+    recording = false; // mic is done; let air guitar / other layers record while the AI re-arranges
+    setRecordingUI(false);
     if (notes.length === 0) return;
     const layer = {
       id: "layer-" + ++layerCounter,
@@ -495,6 +500,7 @@ async function addLayer() {
     layers.push(layer);
     createLayerCard(layer);
     setInstrument(layer.id, layer.instrument);
+    syncLayerToSections(layer);
     status(`${layer.name} added. Re-arranging the band around all your layers…`);
     setStage("ai");
     await arrange();
@@ -627,6 +633,7 @@ async function callGemini(prompt) {
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${key}`;
     const send = (noThinking) =>
       fetch(url, {
+        signal: AbortSignal.timeout ? AbortSignal.timeout(20000) : undefined,
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -1042,6 +1049,19 @@ $("autoTune").addEventListener("change", (e) => {
 });
 
 // ---- 2. Song builder: sections + timeline ----
+// New/updated layers must also go into every saved section; otherwise the Studio shows them empty
+// and loading a section (clicking it, editing it) replaces the live layers and they "disappear".
+function syncLayerToSections(layer) {
+  if (!layer || !sections.length) return;
+  const copy = JSON.parse(JSON.stringify(layer));
+  sections.forEach((sec) => {
+    const i = sec.layers.findIndex((l) => l.id === layer.id);
+    if (i >= 0) sec.layers[i] = JSON.parse(JSON.stringify(copy));
+    else sec.layers.push(JSON.parse(JSON.stringify(copy)));
+  });
+  if (typeof renderTimeline === "function") renderTimeline();
+}
+
 function snapshotSection(name) {
   return {
     uid: "s" + Date.now() + Math.random().toString(36).slice(2, 6),
@@ -2136,6 +2156,7 @@ function addAirGuitarLayer(notes) {
   }
   trackInstr.air = "guitar-electric";
   setInstrument("air", "guitar-electric");
+  syncLayerToSections(layer);
   updateCardInfo("air");
   updateSongUI();
   play(); // restart the loop with the air guitar included

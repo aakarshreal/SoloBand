@@ -6,7 +6,7 @@ import { AirAPI } from "./app.js";
 // ---- tunables ----
 const STRUM_THRESHOLD = 0.45; // lower = easier strums // right-hand wrist downward speed (frame heights per second)
 const HOLD_FRAMES = 3; // frames the fret hand must stay in a new zone before it switches
-const STRUM_COOLDOWN_MS = 130;
+const STRUM_COOLDOWN_MS = 200;
 const STRUM_MIN_MOVE = 0.03; // minimum hand travel (fraction of frame height)
 
 const MP_VERSION = "0.10.14";
@@ -40,6 +40,8 @@ let calLabel = ""; // fret-hand tip samples during a countdown, for a stable cap
 let zone = -1, zoneCandidate = -1, zoneFrames = 0;
 let wristBuf = []; // strum-hand wrist samples {y, t}
 let lastStrum = 0;
+let lastDir = 0; // +1 = last strum was down, -1 = up; must reverse before the next strum
+let turnY = null; // where the hand was when the last strum fired
 let recording = false, recStrums = [], recT0 = 0;
 
 // ---------------------------------------------------------------- panel
@@ -450,6 +452,7 @@ function drawFretboard(a, b, active) {
 // ---------------------------------------------------------------- strum
 function trackStrum(palm, now, canTrigger) {
   const y = palm.y / overlay.height; // normalized; mirroring doesn't affect y
+  if (now - lastStrum > 600) { lastDir = 0; turnY = null; } // paused: next stroke either way counts
   wristBuf.push({ y, t: now });
   while (wristBuf.length && now - wristBuf[0].t > 350) wristBuf.shift();
   if (!canTrigger || wristBuf.length < 2) return;
@@ -464,8 +467,17 @@ function trackStrum(palm, now, canTrigger) {
   const move = Math.max(down, up);
   const dt = Math.max((now - (down >= up ? minT : maxT)) / 1000, 0.016);
   const speed = move / dt;
+  const dir = down >= up ? 1 : -1;
+  // one stroke = one strum: after a down-strum, wait until the hand comes back up (and vice versa)
+  if (lastDir !== 0 && dir === lastDir) {
+    if (turnY !== null && (dir === 1 ? y > turnY : y < turnY)) turnY = y; // still travelling the same way
+    return;
+  }
+  if (lastDir !== 0 && turnY !== null && Math.abs(y - turnY) < STRUM_MIN_MOVE) return; // hasn't reversed enough yet
   if (move > STRUM_MIN_MOVE && speed > STRUM_THRESHOLD && now - lastStrum > STRUM_COOLDOWN_MS) {
     lastStrum = now;
+    lastDir = dir;
+    turnY = y;
     console.log(`[SoloBand] strum ${down >= up ? "↓" : "↑"} speed=${speed.toFixed(2)} move=${move.toFixed(2)}`);
     wristBuf = [{ y, t: now }]; // reset so one motion = one strum
     strum();
@@ -497,7 +509,7 @@ async function startAirRecording() {
     return;
   }
   if (AirAPI.isBusy()) {
-    airStatus("Something else is recording right now.", true);
+    airStatus("Finish the current mic recording first (wait for the count-in/recording to end), then try again.", true);
     return;
   }
   if (state !== "ready" || !fretP0 || !fretP1) {
