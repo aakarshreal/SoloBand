@@ -31,7 +31,8 @@ const INSTRUMENTS = {
   "saxophone": ["As3", "C4", "E4", "G4", "As4", "C5"],
   "trumpet": ["A3", "C4", "F4", "G4", "As4", "D5"],
   "guitar-acoustic": ["A2", "C3", "E3", "G3", "A3", "C4", "E4"],
-  "guitar-electric": ["A2", "C3", "E3", "A3", "C4", "E4", "A4"],
+  // the upstream repo has no E3/E4 files for electric guitar — use samples that exist
+  "guitar-electric": ["E2", "Fs2", "A2", "C3", "Ds3", "Fs3", "A3", "C4", "Ds4", "Fs4", "A4"],
   "bass-electric": ["E1", "As1", "Cs2", "E2", "G2", "As2", "Cs3", "E3"],
 };
 const INSTRUMENT_LIST = Object.keys(INSTRUMENTS);
@@ -473,6 +474,7 @@ function setRecordingUI(on) {
   $("humBtn").disabled = on || !audioStarted;
   $("humBtn").classList.toggle("recording", on);
   $("addLayerBtn").disabled = on || !audioStarted || layers.length === 0 || layers.length >= MAX_LAYERS;
+  if (typeof updateSongUI === "function") updateSongUI(); // re-enable song buttons once recording ends
 }
 
 // ---- 3. Add a hummed layer ("band of me") ----
@@ -2101,3 +2103,76 @@ Rules: "progression" = EXACTLY 4 roman numerals in the song key (one chord per h
     if (btn && btn.isConnected) btn.disabled = false;
   }
 }
+
+// ======================================================================
+// AIR GUITAR API — consumed by js/airguitar.js (keeps that feature out
+// of the main pipeline except for this thin bridge)
+// ======================================================================
+function airZoneNotes() {
+  let pcs;
+  if (arrangement?.key) {
+    const key = parseKey(arrangement.key);
+    const scale = key.minor ? [0, 2, 3, 5, 7, 8, 10] : [0, 2, 4, 5, 7, 9, 11];
+    pcs = new Set(scale.map((s) => (key.pc + s) % 12));
+  } else {
+    pcs = new Set([0, 3, 5, 7, 10]); // C minor pentatonic before any arrangement exists
+  }
+  const notes = [];
+  for (let m = 52; m <= 79 && notes.length < 7; m++) if (pcs.has(m % 12)) notes.push(m); // E3–G5 (an octave up so it cuts through the mix)
+  return notes;
+}
+
+function addAirGuitarLayer(notes) {
+  let layer = getTrack("air");
+  if (layer) {
+    layer.notes = notes;
+    layer.rawNotes = notes.map((n) => ({ ...n }));
+  } else {
+    layer = { id: "air", name: "Air guitar", notes, rawNotes: notes.map((n) => ({ ...n })), instrument: "guitar-electric" };
+    layers.push(layer);
+    createLayerCard(layer);
+    const small = $("card-air")?.querySelector("small");
+    if (small) small.textContent = "air guitar";
+  }
+  trackInstr.air = "guitar-electric";
+  setInstrument("air", "guitar-electric");
+  updateCardInfo("air");
+  updateSongUI();
+  play(); // restart the loop with the air guitar included
+  status("🎸 Air guitar layer added — it now plays in the loop, sections, song and download.");
+}
+
+export const AirAPI = {
+  REC: { bpm: BPM, steps: STEPS, stepDur: STEP_DUR },
+  isReady: () => audioStarted,
+  isBusy: () => recording,
+  setBusy(on) {
+    recording = on;
+    setRecordingUI(on);
+  },
+  scaleZones: airZoneNotes,
+  async ensureVoice() {
+    if (!audioStarted) return null;
+    await setInstrument("air", "guitar-electric");
+    return voices.air || null;
+  },
+  jamTrigger(midi, dur = 0.8) {
+    if (!audioStarted) return;
+    if (!voices.air) setInstrument("air", trackInstr.air || "guitar-electric"); // gives a synth voice instantly, sampler when loaded
+    voices.air?.trigger(Tone.now() + 0.01, [midiName(midi)], dur);
+  },
+  // stops the loop the same way hum recording does; returns true if something was playing
+  stopForRecord() {
+    const wasPlaying = Tone.Transport.state === "started";
+    Tone.Transport.stop();
+    Tone.Transport.cancel(0);
+    Tone.Transport.loop = false;
+    Tone.Transport.position = 0;
+    return wasPlaying;
+  },
+  resumeLoop() {
+    if (songMode) playSong();
+    else if (arrangement) play();
+  },
+  addLayer: addAirGuitarLayer,
+};

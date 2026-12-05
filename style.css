@@ -399,3 +399,67 @@ main { max-width: 960px; margin: 0 auto; display: grid; gap: 16px; }
 .chord-editor select { width: 90px; }
 .roll-gutter span { height: 20px; flex: 0 0 20px; }
 .hidden { display: none; }
+
+/* ---- Air guitar panel ---- */
+.air-panel {
+  position: fixed;
+  top: 84px;
+  right: 16px;
+  width: 350px;
+  z-index: 60;
+  background: var(--panel);
+  border: 1px solid #2a3142;
+  border-radius: 14px;
+  padding: 12px;
+  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.55);
+}
+.air-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-weight: 700;
+  margin-bottom: 8px;
+}
+.air-head button {
+  background: none;
+  border: none;
+  color: var(--text-dim, #8b93a7);
+  font-size: 16px;
+  cursor: pointer;
+}
+.air-video-wrap { position: relative; border-radius: 10px; overflow: hidden; background: #000; }
+#airVideo { display: block; width: 100%; transform: scaleX(-1); }
+#airOverlay { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+.air-msg {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  padding: 0 18px;
+  color: #fff;
+  font-weight: 700;
+  font-size: 15px;
+  text-shadow: 0 2px 8px rgba(0, 0, 0, 0.9);
+  background: rgba(13, 15, 20, 0.35);
+  pointer-events: none;
+}
+.air-controls { display: flex; gap: 8px; margin-top: 10px; }
+.air-controls .btn { flex: 0 0 auto; font-size: 13px; padding: 6px 10px; }
+.air-status { display: block; margin-top: 8px; font-size: 13px; color: var(--text-dim, #8b93a7); min-height: 18px; }
+.air-status.air-error { color: #f87171; }
+.air-hint { margin-top: 6px; font-size: 11px; color: var(--text-dim, #8b93a7); line-height: 1.4; }
+
+/* keep the air guitar panel fully on screen */
+.air-panel {
+  position: fixed !important;
+  right: 16px !important;
+  top: 16px !important;
+  left: auto !important;
+  width: min(420px, calc(100vw - 32px)) !important;
+  max-height: calc(100vh - 32px);
+  overflow: auto;
+  z-index: 1000;
+}
+.air-panel video, .air-panel canvas { max-width: 100%; }

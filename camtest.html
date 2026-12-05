@@ -1,0 +1,18 @@
+<!DOCTYPE html><html><body style="background:#111;color:#eee;font:16px sans-serif;padding:20px">
+<h2>Camera test</h2><button id="go" style="font-size:18px">Start camera</button>
+<pre id="log"></pre><video id="v" autoplay playsinline muted style="width:480px;background:#000"></video>
+<script>
+const log=(m)=>{document.getElementById('log').textContent+=m+"\n";console.log(m);};
+document.getElementById('go').onclick=async()=>{
+  try{
+    log("secure context: "+window.isSecureContext+" | url: "+location.href);
+    const s=await navigator.mediaDevices.getUserMedia({video:true});
+    const t=s.getVideoTracks()[0];
+    log("GOT STREAM: "+t.label+" | state: "+t.readyState+" | muted: "+t.muted);
+    const cams=(await navigator.mediaDevices.enumerateDevices()).filter(d=>d.kind==="videoinput");
+    log("cameras: "+JSON.stringify(cams.map(c=>c.label)));
+    const v=document.getElementById('v'); v.srcObject=s; await v.play();
+    setTimeout(()=>log("video size: "+v.videoWidth+"x"+v.videoHeight),1500);
+  }catch(e){log("ERROR: "+e.name+" - "+e.message);}
+};
+</script></body></html>
