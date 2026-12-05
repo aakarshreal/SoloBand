@@ -772,6 +772,7 @@ function play(a = arrangement) {
   const bpm = Math.max(70, Math.min(120, Math.round(a?.bpm) || BPM));
   curStepDur = 60 / bpm / 4;
   Tone.Transport.bpm.value = bpm;
+  if (chordsFilter) chordsFilter.frequency.rampTo(a?.groove === "lofi" ? 2800 : 12000, 0.3);
   const audio = a ? ensureAudio(a) : null;
 
   layers.forEach((l) => {
@@ -1266,15 +1267,17 @@ function buildSongParts(occurrences, onEnd) {
     if (!voices[id] || voices[id].instrument !== inst) setInstrument(id, inst);
   });
 
-  // highlight the current section block, and stop at the end
+  // highlight the current section block (cosmetic), and stop at the end.
+  // The end must NOT go through Tone.Draw — Draw needs requestAnimationFrame,
+  // which freezes in background tabs (same trap as the old recorder).
   const sectionDur = STEPS * curStepDur;
   occurrences.forEach((s, k) => {
     Tone.Transport.schedule((time) => {
       Tone.Draw.schedule(() => highlightBlock(Math.floor(k / 2)), time);
     }, k * sectionDur);
   });
-  Tone.Transport.schedule((time) => {
-    Tone.Draw.schedule(() => finishSong(onEnd), time);
+  Tone.Transport.schedule(() => {
+    finishSong(onEnd);
   }, totalSteps * curStepDur + 0.05);
 
   Tone.Transport.loopEnd = totalSteps * curStepDur + 0.1;

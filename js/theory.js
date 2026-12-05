@@ -29,23 +29,20 @@ export function parseKey(keyStr) {
 
 export function snapToScale(midi, key) {
   const scale = key.minor ? MINOR_SCALE : MAJOR_SCALE;
-  const best = (pitch) => {
-    const pc = ((pitch % 12) + 12) % 12;
-    let dist = 12;
-    let winner = pitch;
-    for (const deg of scale) {
-      for (const shift of [-12, 0, 12]) {
-        const cand = pitch + (((deg - pc) % 12 + 12) % 12) + shift;
-        const d = Math.abs(cand - pitch);
-        if (d < dist || (d === dist && cand > pitch)) {
-          dist = d;
-          winner = cand;
-        }
-      }
+  const rel = (((midi - key.pc) % 12) + 12) % 12;
+  if (scale.includes(rel)) return midi;
+  let best = midi;
+  let bestAbs = 99;
+  let bestOff = 0;
+  for (const deg of scale) {
+    const off = deg - rel;
+    const abs = Math.abs(off);
+    if (abs < bestAbs || (abs === bestAbs && off > bestOff)) {
+      bestAbs = abs;
+      bestOff = off;
     }
-    return winner;
-  };
-  return best(midi);
+  }
+  return midi + bestOff;
 }
 
 export function fitOctaves(notes, inst) {
@@ -146,10 +143,8 @@ export function buildBass(chords, groove, energy) {
   const events = [];
   chords.forEach((c) => {
     const rootMidi = 28 + ((c.rootPc - 4 + 12) % 12); // E1 = 28
-    [0, 16].forEach((barStart) => {
-      pattern.forEach(([at, dur, iv]) => {
-        events.push({ step: barStart + at, midi: rootMidi + iv, durationSteps: dur });
-      });
+    pattern.forEach(([at, dur, iv]) => {
+      events.push({ step: c.step + at, midi: rootMidi + iv, durationSteps: dur });
     });
   });
   return events;
