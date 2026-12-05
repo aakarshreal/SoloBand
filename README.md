@@ -82,8 +82,6 @@ Tip: use earbuds with a mic in noisy rooms for the cleanest pitch detection.
 
 Built at the **Berkeley AI Builders Hackathon** (Dec 4, 2026) using **[Qoder](https://qoder.com)**. I wrote spec-style prompts, Qoder generated the multi-file app, and I iterated step by step by testing by ear and describing what to fix (pitch-detection thresholds, loop sync, model fallbacks, mix).
 
-Other AI tools: Claude helped with idea brainstorming, planning the prompts, and debugging a few API and timing issues.
-
 ---
 
 *Your next song idea doesn't have to die in your voice memos.* 🎶
