@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SoloBand — hum it, we'll play it</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <header>
+    <h1>Solo<span>Band</span></h1>
+    <p class="tagline">Hum a melody. Get a band.</p>
+    <ol id="flow" class="flow">
+      <li data-stage="hum"><span class="icon">🎤</span> Your hum</li>
+      <li data-stage="notes"><span class="icon">🎼</span> Notes</li>
+      <li data-stage="ai"><span class="icon">🤖</span> AI arranging</li>
+      <li data-stage="band"><span class="icon">🎧</span> Your band</li>
+    </ol>
+  </header>
+
+  <main>
+    <section class="controls">
+      <button id="startBtn" class="btn primary">▶ Start audio</button>
+      <button id="humBtn" class="btn accent" disabled>🎙 Hum melody (2 bars)</button>
+      <button id="stopBtn" class="btn" disabled>⏹ Stop</button>
+      <span id="status" class="status">Click “Start audio” first.</span>
+    </section>
+
+    <section id="explanation" class="explanation hidden"></section>
+
+    <section class="moods">
+      <span class="moods-label">Mood:</span>
+      <button class="btn mood" data-mood="Sad" disabled>😢 Sad</button>
+      <button class="btn mood" data-mood="Hype" disabled>🔥 Hype</button>
+      <button class="btn mood" data-mood="Lofi" disabled>🌙 Lofi</button>
+      <button class="btn mood" data-mood="Jazzy" disabled>🎷 Jazzy</button>
+    </section>
+
+    <section class="cards">
+      <div class="card" id="card-melody">
+        <h2>Melody <small>your hum</small></h2>
+        <div class="card-body" id="melodyNotes">—</div>
+      </div>
+      <div class="card" id="card-chords">
+        <h2>Chords <small id="keyLabel"></small></h2>
+        <div class="card-body" id="chordInfo">—</div>
+      </div>
+      <div class="card" id="card-bass">
+        <h2>Bass</h2>
+        <div class="card-body" id="bassInfo">—</div>
+      </div>
+      <div class="card" id="card-drums">
+        <h2>Drums</h2>
+        <div class="card-body" id="drumInfo">—</div>
+      </div>
+    </section>
+  </main>
+
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/tone/14.8.49/Tone.js"></script>
+  <script src="js/config.js"></script>
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>
