@@ -150,3 +150,18 @@ main { max-width: 960px; margin: 0 auto; display: grid; gap: 16px; }
 .card.muted { opacity: 0.35; }
 
 .card.pulse { box-shadow: 0 0 20px rgba(124, 92, 255, 0.45); border-color: var(--accent); }
+
+.inst-slot { margin-top: 8px; }
+
+.inst-select {
+  width: 100%;
+  background: var(--panel-2);
+  color: var(--text);
+  border: 1px solid #2c3348;
+  border-radius: 8px;
+  padding: 6px 8px;
+  font-size: 0.8rem;
+  cursor: pointer;
+  outline: none;
+}
+.inst-select:hover { border-color: var(--accent); }

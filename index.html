@@ -22,6 +22,7 @@
     <section class="controls">
       <button id="startBtn" class="btn primary">▶ Start audio</button>
       <button id="humBtn" class="btn accent" disabled>🎙 Hum melody (2 bars)</button>
+      <button id="addLayerBtn" class="btn" disabled>➕ Add a layer</button>
       <button id="stopBtn" class="btn" disabled>⏹ Stop</button>
       <span id="status" class="status">Click “Start audio” first.</span>
     </section>
@@ -39,14 +40,17 @@
     <section class="cards">
       <div class="card" id="card-melody">
         <h2>Melody <small>your hum</small></h2>
+        <div class="inst-slot"></div>
         <div class="card-body" id="melodyNotes">—</div>
       </div>
       <div class="card" id="card-chords">
         <h2>Chords <small id="keyLabel"></small></h2>
+        <div class="inst-slot"></div>
         <div class="card-body" id="chordInfo">—</div>
       </div>
       <div class="card" id="card-bass">
         <h2>Bass</h2>
+        <div class="inst-slot"></div>
         <div class="card-body" id="bassInfo">—</div>
       </div>
       <div class="card" id="card-drums">
