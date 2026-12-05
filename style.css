@@ -235,3 +235,41 @@ main { max-width: 960px; margin: 0 auto; display: grid; gap: 16px; }
   border-color: var(--accent-2);
   box-shadow: 0 0 16px rgba(34, 211, 238, 0.4);
 }
+
+/* ---- Volume mixer ---- */
+.vol-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 8px 0;
+}
+.vol-row input[type="range"] {
+  flex: 1;
+  min-width: 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+.vol-row .vol-val {
+  font-size: 0.7rem;
+  color: var(--dim);
+  min-width: 42px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.master-vol {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+}
+.master-vol input[type="range"] {
+  width: 110px;
+  accent-color: var(--accent-2);
+  cursor: pointer;
+}
+.master-vol #masterVolVal {
+  font-size: 0.75rem;
+  color: var(--dim);
+  min-width: 40px;
+  font-variant-numeric: tabular-nums;
+}

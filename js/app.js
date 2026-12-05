@@ -1,18 +1,28 @@
 /* SoloBand — hum a melody, AI arranges a band around it */
 import { PitchDetector } from "https://cdn.jsdelivr.net/npm/pitchy@4.1.0/+esm";
+import {
+  RANGES,
+  parseKey,
+  snapToScale,
+  fitOctaves,
+  buildArrangementAudio,
+} from "./theory.js";
 
 // ---- Tunables ----
-const BPM = 90;
+const BPM = 90; // recording tempo; playback tempo comes from the AI's bpm
 const STEPS = 32; // 2 bars of 16th steps
-const STEP_DUR = 60 / BPM / 4; // seconds per 16th step
+const STEP_DUR = 60 / BPM / 4; // seconds per 16th step at the recording tempo
 const RECORD_MS = STEPS * STEP_DUR * 1000; // ~5333ms
 const FRAME_MS = 20; // pitch detection interval
 const VOLUME_THRESHOLD = 0.01; // RMS below this = silence, ignored
 const STABLE_FRAMES = 3; // frames a pitch must hold to count as a note
 const MAX_LAYERS = 4; // hummed layers incl. the original melody
+const GROOVES = ["pop", "lofi", "hiphop", "rock", "ballad", "jazz"];
+const DEFAULT_MIX = { melody: -5, chords: -12, bass: -8, drums: -5 }; // dB per track type
 
 // ---- Instruments (real samples: nbrosowsky/tonejs-instruments) ----
 const SAMPLE_BASE = "https://nbrosowsky.github.io/tonejs-instruments/samples/";
+const DRUM_BASE = "https://tonejs.github.io/audio/drum-samples/CR78/";
 const INSTRUMENTS = {
   "violin": ["A3", "C4", "E4", "G4", "A4", "C5", "E5"],
   "cello": ["A2", "C3", "E3", "G3", "A3", "C4", "E4"],
@@ -32,19 +42,27 @@ const LAYER_DEFAULTS = ["cello", "flute", "saxophone"]; // 2nd, 3rd, 4th hummed 
 let audioStarted = false;
 let recording = false;
 let layers = []; // [{id, name, notes:[{step,midi,durationSteps}], instrument}] — [0] is the original melody
-let arrangement = null;
+let arrangement = null; // {key, progression, groove, bpm, energy, instruments, explanation, _audio}
 let workingModel = null; // first Gemini model that responded
 let parts = {}; // Tone.Part per track id
-let voices = {}; // per track id: {trigger(t, noteNames, dur)}
+let voices = {}; // per track id: {instrument, trigger(t, noteNames, dur, vel), dispose?}
 let mutes = {}; // per track id
 let trackInstr = {}; // track id -> instrument name
 let activeSteps = {}; // per track id: Set of active steps (for card pulses)
 let pulseLoop = null;
 let layerCounter = 0;
-let masterReverb = null;
-let fallbackSynth = null;
-let drumSynths = null;
-const samplerCache = new Map(); // instrument -> {sampler, ready}
+let curStepDur = STEP_DUR; // playback step length — set from the arrangement's bpm
+// mix chain: trackVol -> (reverb for melody/chords | dry for bass/drums) -> masterVol -> comp -> limiter -> out
+let masterVol = null;
+let melodyVerb = null;
+let chordsVerb = null;
+let chordsFilter = null;
+const volNodes = {}; // track id -> Tone.Volume
+let fallbackSynth = null; // melody/chords emergency fallback (routed to melodyVerb)
+let drumSynths = null; // synth fallback for kick/snare/hat
+let drumVoices = null; // loaded CR78 sample voices {kick, snare, hat}
+let drumVoicesReady = null;
+const samplerCache = new Map(); // "instrument|trackId" -> {sampler, ready}
 
 // ---- Song builder state ----
 let autoTuneOn = true;
@@ -86,27 +104,31 @@ async function start() {
   await Tone.start();
   Tone.Transport.bpm.value = BPM;
 
-  masterReverb = new Tone.Reverb({ decay: 2.8, wet: 0.22 }).toDestination();
-  fallbackSynth = new Tone.PolySynth(Tone.Synth, {
-    oscillator: { type: "triangle" },
-    envelope: { attack: 0.01, decay: 0.2, sustain: 0.4, release: 0.3 },
-  }).connect(masterReverb);
-  fallbackSynth.volume.value = -10;
+  const comp = new Tone.Compressor({ threshold: -18, ratio: 2.5, attack: 0.005, release: 0.2 });
+  const limiter = new Tone.Limiter(-1);
+  masterVol = new Tone.Volume(0).chain(comp, limiter).toDestination();
+
+  melodyVerb = new Tone.Reverb({ decay: 2.4, wet: 0.28 }).connect(masterVol);
+  chordsFilter = new Tone.Filter(12000, "lowpass"); // dropped low for lofi grooves
+  chordsVerb = new Tone.Reverb({ decay: 2.6, wet: 0.32 });
+  chordsFilter.connect(chordsVerb);
+  chordsVerb.connect(masterVol);
 
   drumSynths = {
-    kick: new Tone.MembraneSynth({ pitchDecay: 0.05, octaves: 6 }).toDestination(),
+    kick: new Tone.MembraneSynth({ pitchDecay: 0.05, octaves: 6 }).connect(getTrackVol("drums")),
     snare: new Tone.NoiseSynth({
       noise: { type: "white" },
       envelope: { attack: 0.001, decay: 0.2, sustain: 0 },
-    }).toDestination(),
+    }).connect(getTrackVol("drums")),
     hat: new Tone.NoiseSynth({
       noise: { type: "white" },
       envelope: { attack: 0.001, decay: 0.05, sustain: 0 },
-    }).connect(new Tone.Filter(8000, "highpass").toDestination()),
+    }).connect(new Tone.Filter(8000, "highpass").connect(getTrackVol("drums"))),
   };
-  drumSynths.kick.volume.value = -4;
-  drumSynths.snare.volume.value = -14;
+  drumSynths.kick.volume.value = -6;
+  drumSynths.snare.volume.value = -12;
   drumSynths.hat.volume.value = -18;
+  getDrumVoices(); // load CR78 samples in the background; synths cover until then
 
   audioStarted = true;
   trackInstr = { ...DEFAULTS };
@@ -115,12 +137,84 @@ async function start() {
   attachInstrumentSelect($("card-melody"), "melody", DEFAULTS.melody);
   attachInstrumentSelect($("card-chords"), "chords", DEFAULTS.chords);
   attachInstrumentSelect($("card-bass"), "bass", DEFAULTS.bass);
+  [["card-melody", "melody"], ["card-chords", "chords"], ["card-bass", "bass"], ["card-drums", "drums"]].forEach(
+    ([cardId, trackId]) => attachVolumeSlider($(cardId), trackId)
+  );
   status("Audio ready — hit “Hum melody”.");
 }
 
-// ---- Sampler cache (loaded once per instrument, reused across tracks/plays) ----
-function getSamplerEntry(instrument) {
-  if (!samplerCache.has(instrument)) {
+// ---- Mix chain plumbing ----
+function defaultDbFor(trackId) {
+  if (trackId === "chords") return DEFAULT_MIX.chords;
+  if (trackId === "bass") return DEFAULT_MIX.bass;
+  if (trackId === "drums") return DEFAULT_MIX.drums;
+  return DEFAULT_MIX.melody; // every hummed layer
+}
+
+function outputFor(trackId) {
+  if (trackId === "chords") return chordsFilter;
+  if (trackId === "bass" || trackId === "drums") return masterVol;
+  return melodyVerb; // hummed layers get the space
+}
+
+function getTrackVol(trackId) {
+  if (!volNodes[trackId]) {
+    const db = defaultDbFor(trackId);
+    volNodes[trackId] = new Tone.Volume(db).connect(outputFor(trackId));
+  }
+  return volNodes[trackId];
+}
+
+// ---- Drum samples (CR78) with synth fallback ----
+function getDrumVoices() {
+  if (drumVoicesReady) return drumVoicesReady;
+  drumVoicesReady = new Promise((resolve) => {
+    const out = {};
+    const make = (name, file, db) =>
+      new Promise((done) => {
+        const s = new Tone.Sampler({ C3: DRUM_BASE + file + ".mp3" }, () => {
+          s.volume.value = db;
+          out[name] = s;
+          done();
+        });
+        s.connect(getTrackVol("drums"));
+      });
+    const load = Promise.all([
+      make("kick", "kick", -4),
+      make("snare", "snare", -8),
+      make("hat", "hihat", -14),
+    ]);
+    Promise.race([load, sleep(10000)]).then(() => {
+      drumVoices = out;
+      resolve();
+    });
+  });
+  return drumVoicesReady;
+}
+
+function playDrum(name, t) {
+  const jitter = name === "kick" ? 0 : Math.random() * 0.016 - 0.008; // ±8ms, kick stays locked
+  const vel = name === "kick" ? 0.85 + Math.random() * 0.15 : 0.7 + Math.random() * 0.3;
+  const when = t + jitter;
+  const v = drumVoices && drumVoices[name];
+  if (v) {
+    try {
+      v.triggerAttackRelease("C3", name === "kick" ? 0.4 : 0.25, when, vel);
+    } catch {}
+  } else if (drumSynths) {
+    try {
+      if (name === "kick") drumSynths.kick.triggerAttackRelease("C1", "8n", when, vel);
+      else if (name === "snare") drumSynths.snare.triggerAttackRelease("16n", when, vel);
+      else drumSynths.hat.triggerAttackRelease("32n", when, vel);
+    } catch {}
+  }
+}
+
+// ---- Sampler cache — one instance per instrument AND track so each track keeps
+// its own volume node; repeat instruments reuse the browser's HTTP cache. ----
+function getSamplerEntry(instrument, trackId) {
+  const cacheKey = instrument + "|" + trackId;
+  if (!samplerCache.has(cacheKey)) {
     const entry = { sampler: null };
     entry.ready = new Promise((resolve) => {
       // Tone 14.8's Sampler takes a plain note->URL map and parses keys as notes,
@@ -138,25 +232,44 @@ function getSamplerEntry(instrument) {
         try {
           sampler.release.value = 0.25;
         } catch {}
-        sampler.connect(masterReverb);
+        sampler.connect(getTrackVol(trackId));
         sampler.volume.value = -10;
       });
       // if samples never arrive, resolve anyway and keep the synth fallback
       Promise.race([load, sleep(20000)]).then(resolve);
     });
-    samplerCache.set(instrument, entry);
+    samplerCache.set(cacheKey, entry);
   }
-  return samplerCache.get(instrument);
+  return samplerCache.get(cacheKey);
 }
 
 // ---- Voices: swap instrument without touching the running Parts ----
-function fallbackVoice() {
+function fallbackVoice(trackId) {
+  const synth = new Tone.PolySynth(Tone.Synth, {
+    oscillator: { type: "triangle" },
+    envelope: { attack: 0.01, decay: 0.2, sustain: 0.4, release: 0.3 },
+  }).connect(getTrackVol(trackId));
+  synth.volume.value = -12;
   return {
-    trigger: (t, notes, dur) => {
+    dispose: () => {
       try {
-        fallbackSynth.triggerAttackRelease(notes, Math.max(dur, 0.1), t);
+        synth.dispose();
       } catch {}
     },
+    trigger: (t, notes, dur, vel) => {
+      try {
+        synth.triggerAttackRelease(notes, Math.max(dur, 0.1), t, vel);
+      } catch {}
+    },
+  };
+}
+
+// random velocity 0.7-1.0 and ±10ms timing on everything human
+function humanize(trigger, jitter = true) {
+  return (t, notes, dur) => {
+    const when = jitter ? t + (Math.random() * 0.02 - 0.01) : t;
+    const vel = 0.7 + Math.random() * 0.3;
+    trigger(when, notes, dur, vel);
   };
 }
 
@@ -165,24 +278,28 @@ async function setInstrument(trackId, instrument) {
   trackInstr[trackId] = instrument;
   const track = getTrack(trackId);
   if (track) track.instrument = instrument;
-  voices[trackId] = { instrument: instrument + " (loading)", ...fallbackVoice() }; // keep sound going while samples load
+  if (voices[trackId]?.dispose) voices[trackId].dispose();
+  voices[trackId] = { instrument: instrument + " (loading)", ...fallbackVoice(trackId) }; // keep sound going while samples load
   showCardLoading(trackId, instrument);
-  const entry = getSamplerEntry(instrument);
+  const entry = getSamplerEntry(instrument, trackId);
   await entry.ready;
   if (trackInstr[trackId] !== instrument) return; // user switched again meanwhile
   if (!entry.sampler) {
     // samples failed to load — keep the synth fallback, but stop retrying
-    voices[trackId] = { instrument, ...fallbackVoice() };
+    if (voices[trackId]?.dispose) voices[trackId].dispose();
+    voices[trackId] = { instrument, ...fallbackVoice(trackId) };
     updateCardInfo(trackId);
     return;
   }
+  if (voices[trackId]?.dispose) voices[trackId].dispose();
+  const sampler = entry.sampler;
   voices[trackId] = {
     instrument,
-    trigger: (t, notes, dur) => {
+    trigger: humanize((t, notes, dur, vel) => {
       try {
-        entry.sampler.triggerAttackRelease(notes, dur, t);
+        sampler.triggerAttackRelease(notes, dur, t, vel);
       } catch {} // overlapping same-pitch retriggers would throw
-    },
+    }),
   };
   updateCardInfo(trackId);
 }
@@ -383,12 +500,17 @@ function createLayerCard(layer) {
   card.id = "card-" + layer.id;
   card.innerHTML = `<h2>${layer.name} <small>your hum</small></h2>`;
   card.appendChild(document.createElement("div")).className = "inst-slot";
+  const volRow = document.createElement("div");
+  volRow.className = "vol-row";
+  volRow.innerHTML = `<input type="range" min="-40" max="6" step="1" value="0"><span class="vol-val"></span>`;
+  card.appendChild(volRow);
   const body = document.createElement("div");
   body.className = "card-body";
   card.appendChild(body);
   document.querySelector(".cards").appendChild(card);
   card.addEventListener("click", () => toggleMute(layer.id));
   attachInstrumentSelect(card, layer.id, layer.instrument);
+  if (audioStarted) attachVolumeSlider(card, layer.id);
   updateCardInfo(layer.id);
 }
 
@@ -410,9 +532,33 @@ function attachInstrumentSelect(card, trackId, current) {
   slot.appendChild(sel);
 }
 
+function attachVolumeSlider(card, trackId) {
+  const row = card.querySelector(".vol-row");
+  if (!row || !audioStarted) return;
+  const slider = row.querySelector("input");
+  const label = row.querySelector(".vol-val");
+  const init = getTrackVol(trackId).volume.value;
+  slider.value = init;
+  label.textContent = `${Math.round(init)}dB`;
+  ["click", "mousedown", "touchstart"].forEach((ev) =>
+    slider.addEventListener(ev, (e) => e.stopPropagation())
+  );
+  slider.addEventListener("input", () => {
+    const v = Number(slider.value);
+    getTrackVol(trackId).volume.rampTo(v, 0.05);
+    label.textContent = `${Math.round(v)}dB`;
+  });
+}
+
 function showCardLoading(trackId, instrument) {
   const body = $(`card-${trackId}`)?.querySelector(".card-body");
   if (body) body.textContent = `Loading ${instrument}…`;
+}
+
+// everything the theory engine derives for an arrangement, cached on it
+function ensureAudio(a) {
+  if (!a._audio) a._audio = buildArrangementAudio(a);
+  return a._audio;
 }
 
 function updateCardInfo(trackId) {
@@ -420,12 +566,12 @@ function updateCardInfo(trackId) {
   if (!card) return;
   const body = card.querySelector(".card-body");
   if (trackId === "chords" && arrangement) {
-    body.textContent = arrangement.chords.slice(0, 6).map((c) => c.notes.map(midiName).join("+")).join("  •  ");
+    body.textContent = `${arrangement.progression.join(" – ")}  ·  ${arrangement.groove} ${arrangement.bpm} BPM · energy ${arrangement.energy}`;
   } else if (trackId === "bass" && arrangement) {
-    body.textContent = arrangement.bass.slice(0, 10).map((b) => midiName(b.midi)).join(" · ");
+    body.textContent = ensureAudio(arrangement).bass.slice(0, 10).map((b) => midiName(b.midi)).join(" · ");
   } else if (trackId === "drums" && arrangement) {
     const counts = { kick: 0, snare: 0, hat: 0 };
-    arrangement.drums.forEach((d) => (counts[d.drum] = (counts[d.drum] || 0) + 1));
+    ensureAudio(arrangement).drums.forEach((d) => (counts[d.drum] = (counts[d.drum] || 0) + 1));
     body.textContent = `🥁 kick ×${counts.kick}  snare ×${counts.snare}  hat ×${counts.hat}`;
   } else {
     const layer = getTrack(trackId);
@@ -488,37 +634,54 @@ async function callGemini(prompt) {
 
 function buildPrompt(mood) {
   const layerData = layers.map((l) => ({ instrument: l.instrument, notes: l.notes }));
-  let p = `You are a music arranger. The user hummed one or more melody layers. Build a band arrangement around ALL of them.
+  let p = `You are a music producer. The user hummed one or more melody layers (each already cleaned and in-key). Design the band around ALL of them.
 
-Hummed layers (16th steps in a 32-step, 2-bar loop at 90 BPM): ${JSON.stringify(layerData)}
-Each note has {step, midi, durationSteps}.
+Hummed layers (16th steps in a 2-bar, 32-step loop): ${JSON.stringify(layerData)}
+Each note: {step, midi, durationSteps}.
 
-Return ONLY a JSON object with these keys:
-- "key": string, e.g. "C major"
-- "explanation": one sentence describing the arrangement vibe
-- "chords": 4-8 entries, each {"step": int, "notes": [3-4 MIDI notes between 48 and 84], "durationSteps": int}
-- "bass": root-note bassline following the chords, MIDI 28-48, each {"step": int, "midi": int, "durationSteps": int}
-- "drums": kick/snare/hat pattern filling both bars, each {"step": int, "drum": "kick"|"snare"|"hat"}
-- "instruments": {"melody": string, "chords": string, "bass": string}, each chosen ONLY from this exact list: ${INSTRUMENT_LIST.join(", ")}
+Return ONLY a JSON object with exactly these keys:
+{
+  "key": "e.g. C major or A minor",
+  "progression": ["i", "VI", "III", "VII"],
+  "groove": "pop",
+  "bpm": 90,
+  "energy": 2,
+  "instruments": {"melody": "violin", "chords": "piano", "bass": "bass-electric"},
+  "explanation": "one sentence describing the vibe"
+}
 
-Rules: fit the harmony to every hummed layer in the key; keep chords and bass aligned; steps are 0-31; durations in 16th steps.
-For "instruments": choose boldly to match the requested mood/vibe — e.g. Hype: guitar-electric/trumpet/saxophone; Sad: cello/violin/piano; Lofi: guitar-electric/piano/flute; Jazzy: saxophone/piano/bass-electric. Only default to violin + piano + bass-electric if no mood suggests otherwise.`;
+Rules:
+- "progression": EXACTLY 4 roman numerals — one chord per half-bar, 2 bars total. Pick a PROVEN progression whose chords fit the melody's notes. Examples: major keys I-V-vi-IV, I-vi-IV-V, vi-IV-I-V, I-IV-V-V; minor keys i-VI-III-VII, i-iv-VII-III, i-VI-iv-V, i-VII-VI-VII. Use UPPER case for major triads, lower case for minor (e.g. VI and III are major in a minor key).
+- "groove": one of pop | lofi | hiphop | rock | ballad | jazz.
+- "bpm": integer 70-120 that suits the groove and the melody's pacing.
+- "energy": 1 (sparse), 2 (steady groove), 3 (full/anthemic).
+- "instruments": each ONLY from this exact list: ${INSTRUMENT_LIST.join(", ")}. Choose boldly for the mood — e.g. Hype: guitar-electric/trumpet/saxophone; Sad: cello/violin/piano; Lofi: guitar-electric/piano/flute; Jazzy: saxophone/piano/bass-electric.
+Do NOT return chord notes, bass notes or drum patterns — the app's theory engine builds every one of those notes from your progression, groove, bpm and energy.`;
 
   if (mood) {
-    p += `\n\nCurrent arrangement: ${JSON.stringify(arrangement)}\nRe-arrange it in a "${mood}" mood — same hummed layers, new band and instruments. Keep the same JSON shape.`;
+    p += `\n\nRe-arrange it in a "${mood}" mood — same hummed layers, new key/progression/groove/bpm/energy/instruments that match the mood.`;
   } else {
-    p += `\n\nDefault mood: a tasteful pop/indie groove that fits the layers.`;
+    p += `\n\nDefault vibe: a tasteful pop/indie groove that fits the layers.`;
   }
   return p;
 }
 
-function validArrangement(a) {
-  return (
-    a &&
-    Array.isArray(a.chords) && a.chords.length > 0 &&
-    Array.isArray(a.bass) && a.bass.length > 0 &&
-    Array.isArray(a.drums) && a.drums.length > 0
-  );
+// coerce the AI's JSON into a safe, complete arrangement object (or null)
+function normalizeArrangement(a) {
+  if (!a || !Array.isArray(a.progression)) return null;
+  const prog = a.progression.filter((r) => typeof r === "string" && r.trim()).map((r) => r.trim()).slice(0, 4);
+  while (prog.length > 0 && prog.length < 4) prog.push(prog[prog.length - 1]);
+  if (prog.length !== 4) return null;
+  const bpm = Math.max(70, Math.min(120, Math.round(Number(a.bpm)) || 90));
+  return {
+    key: typeof a.key === "string" && a.key.trim() ? a.key.trim() : "C major",
+    progression: prog,
+    groove: GROOVES.includes(a.groove) ? a.groove : "pop",
+    bpm,
+    energy: Math.max(1, Math.min(3, Math.round(Number(a.energy)) || 2)),
+    instruments: a.instruments && typeof a.instruments === "object" ? a.instruments : {},
+    explanation: typeof a.explanation === "string" ? a.explanation : "",
+  };
 }
 
 async function arrange(mood = null) {
@@ -532,16 +695,17 @@ async function arrange(mood = null) {
     } catch {
       result = await callGemini(buildPrompt(mood)); // retry once
     }
-    if (!validArrangement(result)) throw new Error("AI returned an unusable arrangement.");
-    arrangement = result;
+    const clean = normalizeArrangement(result);
+    if (!clean) throw new Error("AI returned an unusable arrangement.");
+    arrangement = clean;
     setStage("band");
 
-    if (mood && result.instruments) applyInstrumentChoices(result.instruments);
+    if (mood) applyInstrumentChoices(clean.instruments);
     applyAutoTune();
     play();
-    $("explanation").textContent = `🤖 ${result.key || ""} — ${result.explanation || ""}`;
+    $("explanation").textContent = `🤖 ${clean.key} · ${clean.groove} · ${clean.bpm} BPM — ${clean.explanation}`;
     $("explanation").classList.remove("hidden");
-    $("keyLabel").textContent = result.key || "";
+    $("keyLabel").textContent = clean.key;
     ["chords", "bass", "drums"].forEach(updateCardInfo);
     setMoodButtons(true);
     setRecordingUI(false);
@@ -589,9 +753,9 @@ function disposeParts() {
 }
 
 function makePart(trackId, events, cb) {
-  const part = new Tone.Part(cb, events.map((e) => ({ time: e.step * STEP_DUR, ...e })));
+  const part = new Tone.Part(cb, events.map((e) => ({ time: e.step * curStepDur, ...e })));
   part.loop = true;
-  part.loopEnd = STEPS * STEP_DUR;
+  part.loopEnd = STEPS * curStepDur;
   part.mute = !!mutes[trackId];
   part.start(0);
   return part;
@@ -605,43 +769,40 @@ function play(a = arrangement) {
   Tone.Transport.position = 0;
   activeSteps = {};
 
+  const bpm = Math.max(70, Math.min(120, Math.round(a?.bpm) || BPM));
+  curStepDur = 60 / bpm / 4;
+  Tone.Transport.bpm.value = bpm;
+  const audio = a ? ensureAudio(a) : null;
+
   layers.forEach((l) => {
     parts[l.id] = makePart(l.id, l.notes, (t, e) => {
-      voices[l.id]?.trigger(t, [midiName(e.midi)], e.durationSteps * STEP_DUR);
+      voices[l.id]?.trigger(t, [midiName(e.midi)], e.durationSteps * curStepDur);
     });
     activeSteps[l.id] = new Set();
   });
 
-  if (a) {
-    parts.chords = makePart("chords", a.chords, (t, e) => {
-      voices.chords?.trigger(t, e.notes.map(midiName), e.durationSteps * STEP_DUR);
+  if (audio) {
+    parts.chords = makePart("chords", audio.chords, (t, e) => {
+      voices.chords?.trigger(t, e.notes.map(midiName), e.durationSteps * curStepDur);
     });
-    parts.bass = makePart("bass", a.bass, (t, e) => {
-      voices.bass?.trigger(t, [midiName(e.midi)], e.durationSteps * STEP_DUR);
+    parts.bass = makePart("bass", audio.bass, (t, e) => {
+      voices.bass?.trigger(t, [midiName(e.midi)], e.durationSteps * curStepDur);
     });
-    parts.drums = makePart(
-      "drums",
-      a.drums.filter((d) => ["kick", "snare", "hat"].includes(d.drum)),
-      (t, e) => {
-        if (e.drum === "kick") drumSynths.kick.triggerAttackRelease("C1", "8n", t);
-        else if (e.drum === "snare") drumSynths.snare.triggerAttackRelease("16n", t);
-        else drumSynths.hat.triggerAttackRelease("32n", t);
-      }
-    );
+    parts.drums = makePart("drums", audio.drums, (t, e) => playDrum(e.drum, t));
   }
 
   // which steps each track is active on (for card pulses)
   layers.forEach((l) => {
     activeSteps[l.id] = new Set(l.notes.flatMap((n) => rangeSteps(n.step, n.durationSteps)));
   });
-  if (a) {
-    activeSteps.chords = new Set(a.chords.flatMap((c) => rangeSteps(c.step, c.durationSteps)));
-    activeSteps.bass = new Set(a.bass.flatMap((b) => rangeSteps(b.step, b.durationSteps)));
-    activeSteps.drums = new Set(a.drums.map((d) => d.step));
+  if (audio) {
+    activeSteps.chords = new Set(audio.chords.flatMap((c) => rangeSteps(c.step, c.durationSteps)));
+    activeSteps.bass = new Set(audio.bass.flatMap((b) => rangeSteps(b.step, b.durationSteps)));
+    activeSteps.drums = new Set(audio.drums.map((d) => Math.floor(d.step)));
   }
 
   // make sure every sounding track actually has a voice for its chosen instrument
-  const soundingTracks = [...layers.map((l) => l.id), ...(a ? ["chords", "bass"] : [])];
+  const soundingTracks = [...layers.map((l) => l.id), ...(audio ? ["chords", "bass"] : [])];
   soundingTracks.forEach((id) => {
     const inst = trackInstr[id];
     if (inst && (!voices[id] || voices[id].instrument !== inst)) setInstrument(id, inst);
@@ -649,7 +810,7 @@ function play(a = arrangement) {
 
   Tone.Transport.loop = true;
   Tone.Transport.loopStart = 0;
-  Tone.Transport.loopEnd = STEPS * STEP_DUR;
+  Tone.Transport.loopEnd = STEPS * curStepDur;
   startPulseLoop(STEPS);
 
   Tone.Transport.start("+0.05");
@@ -713,6 +874,13 @@ $("humBtn").addEventListener("click", hum);
 $("stopBtn").addEventListener("click", stopPlayback);
 $("addLayerBtn").addEventListener("click", addLayer);
 
+// master volume
+$("masterVol").addEventListener("input", (e) => {
+  if (!audioStarted) return;
+  masterVol.volume.rampTo(Number(e.target.value), 0.05);
+  $("masterVolVal").textContent = `${Math.round(e.target.value)}dB`;
+});
+
 // debug hooks: skip the mic to exercise instruments -> AI -> band
 window.SoloBand = {
   debug: () => ({
@@ -725,8 +893,10 @@ window.SoloBand = {
       notesMidis: l.notes.map((n) => n.midi),
       rawMidis: (l.rawNotes || []).map((n) => n.midi),
     })),
-    arrangementInstruments: arrangement?.instruments,
-    key: arrangement?.key,
+    arrangement: arrangement
+      ? { key: arrangement.key, progression: arrangement.progression, groove: arrangement.groove, bpm: arrangement.bpm, energy: arrangement.energy }
+      : null,
+    drumVoicesLoaded: !!(drumVoices && drumVoices.kick),
     sections: sections.map((s) => s.name),
     songMode,
     autoTuneOn,
@@ -781,39 +951,27 @@ window.SoloBand = {
   },
 };
 
-// ---- 1. Auto-tune to key ----
-const RANGES = {
-  "violin": [60, 84], "cello": [36, 60], "piano": [24, 96], "flute": [60, 84],
-  "saxophone": [48, 72], "trumpet": [55, 79], "guitar-acoustic": [40, 64],
-  "guitar-electric": [40, 64], "bass-electric": [28, 52],
-};
-
-function parseKey(keyStr) {
-  const m = /([A-G])([#b]?)\s*(major|minor)/i.exec(keyStr || "");
-  if (!m) return null;
-  let pc = NOTE_NAMES.indexOf(m[1].toUpperCase() + (m[2] === "#" ? "#" : ""));
-  if (m[2] === "b") pc = (pc + 11) % 12;
-  const scale = /minor/i.test(m[3]) ? [0, 2, 3, 5, 7, 8, 10] : [0, 2, 4, 5, 7, 9, 11];
-  return { pc, scale };
-}
-
-function snapToScale(midi, key) {
-  const rel = (((midi - key.pc) % 12) + 12) % 12;
-  if (key.scale.includes(rel)) return midi;
-  let bestOff = 0, bestAbs = 99;
-  for (const s of key.scale) {
-    const off = (((s - rel + 18) % 12) - 6); // -6..5
-    const abs = Math.abs(off);
-    if (abs < bestAbs || (abs === bestAbs && off > bestOff)) { bestAbs = abs; bestOff = off; }
+// ---- 1. Auto-tune + hum cleanup ----
+// snap to scale -> delete notes shorter than 2 steps -> merge repeated notes ->
+// fill tiny gaps (legato) -> fit octave to the instrument's range
+function cleanMelody(raw, key, inst) {
+  let notes = raw.map((n) => ({ ...n, midi: snapToScale(n.midi, key) }));
+  notes = notes.filter((n) => n.durationSteps >= 2);
+  const merged = [];
+  notes.forEach((n) => {
+    const last = merged[merged.length - 1];
+    if (last && last.midi === n.midi && last.step + last.durationSteps >= n.step) {
+      last.durationSteps = Math.max(last.durationSteps, n.step + n.durationSteps - last.step);
+    } else {
+      merged.push(n);
+    }
+  });
+  for (let i = 0; i < merged.length - 1; i++) {
+    const gap = merged[i + 1].step - (merged[i].step + merged[i].durationSteps);
+    if (gap > 0 && gap <= 2) merged[i].durationSteps += gap; // legato: close tiny gaps
   }
-  return midi + bestOff;
-}
-
-function fitOctaves(notes, inst) {
-  const [lo, hi] = RANGES[inst] || [48, 84];
-  const avg = notes.reduce((a, n) => a + n.midi, 0) / notes.length;
-  const shift = 12 * Math.round(((lo + hi) / 2 - avg) / 12);
-  return notes.map((n) => ({ ...n, midi: Math.max(24, Math.min(96, n.midi + shift)) }));
+  merged.forEach((n) => (n.durationSteps = Math.min(n.durationSteps, STEPS - n.step)));
+  return fitOctaves(merged, inst);
 }
 
 function applyAutoTune() {
@@ -821,7 +979,7 @@ function applyAutoTune() {
   layers.forEach((l) => {
     const raw = l.rawNotes || l.notes;
     if (autoTuneOn && key) {
-      l.notes = fitOctaves(raw.map((n) => ({ ...n, midi: snapToScale(n.midi, key) })), l.instrument);
+      l.notes = cleanMelody(raw, key, l.instrument);
     } else {
       l.notes = raw.map((n) => ({ ...n }));
     }
@@ -943,31 +1101,29 @@ $("saveSectionBtn").addEventListener("click", () => {
 
 // ---- 3. AI "make it a song" ----
 function buildSongPrompt() {
-  const seed = {
-    key: arrangement.key,
-    chords: arrangement.chords,
-    bass: arrangement.bass,
-    drums: arrangement.drums,
-  };
+  const a = arrangement;
+  const seed = { key: a.key, progression: a.progression, groove: a.groove, bpm: a.bpm, energy: a.energy };
   return `You are a song producer. The user hummed these layers and has a working 2-bar section (the "seed"):
 
 Hummed layers: ${JSON.stringify(layers.map((l) => ({ instrument: l.instrument, notes: l.notes })))}
 Seed section: ${JSON.stringify(seed)}
 
 Write a full song structure reusing the user's hummed layers. Return ONLY JSON:
-{"explanation": "one sentence", "sections": [
-  {"name": "Intro",   "chords": [...], "bass": [...], "drums": []},
-  {"name": "Verse",   "chords": [...], "bass": [...], "drums": [...]},
-  {"name": "Chorus",  "chords": [...], "bass": [...], "drums": [...]},
-  {"name": "Bridge",  "chords": [...], "bass": [...], "drums": [...]},
-  {"name": "Outro",   "chords": [...], "bass": [...], "drums": [...]}
+{"explanation": "one sentence", "bpm": 90, "sections": [
+  {"name": "Intro",  "progression": ["i", "VI", "III", "VII"], "groove": "ballad", "energy": 1},
+  {"name": "Verse",  "progression": ["i", "VI", "III", "VII"], "groove": "pop", "energy": 2},
+  {"name": "Chorus", "progression": ["VI", "VII", "i", "v"],   "groove": "pop", "energy": 3},
+  {"name": "Bridge", "progression": ["iv", "VII", "III", "VI"], "groove": "ballad", "energy": 2},
+  {"name": "Outro",  "progression": ["i", "VI", "i", "VII"],   "groove": "ballad", "energy": 1}
 ]}
 
 Rules:
 - Exactly these 5 section names, in this order.
-- Same format as the seed: 16th steps in a 32-step, 2-bar loop at 90 BPM; chords entries {"step": int, "notes": [3-4 MIDI notes 48-84], "durationSteps": int}; bass {"step": int, "midi": 28-48, "durationSteps": int}; drums {"step": int, "drum": "kick"|"snare"|"hat"}.
-- Intro: sparse, NO drums. Verse: gentle groove. Chorus: bigger — busier drums, fuller chords. Bridge: different chords/progression. Outro: wind down.
-- Stay in the seed's key; keep chords and bass aligned.`;
+- One "bpm" for the whole song, integer 70-120.
+- Every section: "progression" = EXACTLY 4 roman numerals (one chord per half-bar, 2 bars total) in the seed's key; UPPER case = major triad, lower case = minor; "groove" from pop | lofi | hiphop | rock | ballad | jazz; "energy" 1-3.
+- Arc: Intro sparse (energy 1, maybe no beat) → Verse gentle → Chorus the biggest moment (energy 3, bigger groove) → Bridge different chords/mood → Outro wind down.
+- Keep the progressions consistent with the seed's key and the melody's notes.
+- Do NOT return chord/bass/drum notes — the app's theory engine builds every note from your progression, groove and energy.`;
 }
 
 async function makeSong() {
@@ -981,19 +1137,29 @@ async function makeSong() {
     } catch {
       result = await callGemini(buildSongPrompt()); // retry once
     }
-    if (!Array.isArray(result.sections) || result.sections.length === 0) {
-      throw new Error("AI returned no sections.");
-    }
+    if (!Array.isArray(result.sections)) throw new Error("AI returned no sections.");
     const snap = snapshotSection("seed");
-    sections = result.sections
-      .filter((s) => Array.isArray(s.chords) && s.chords.length && Array.isArray(s.bass) && s.bass.length && Array.isArray(s.drums))
+    const bpm = Math.max(70, Math.min(120, Math.round(Number(result.bpm)) || arrangement.bpm || 90));
+    const cleaned = result.sections
       .map((s) => ({
-        uid: "s" + Date.now() + Math.random().toString(36).slice(2, 6),
-        name: s.name,
-        layers: JSON.parse(JSON.stringify(snap.layers)),
-        arrangement: { key: arrangement.key, chords: s.chords, bass: s.bass, drums: s.drums },
-        instruments: { ...snap.instruments },
-      }));
+        name: typeof s.name === "string" ? s.name : "Section",
+        a: normalizeArrangement({
+          key: arrangement.key,
+          progression: s.progression,
+          groove: s.groove,
+          bpm,
+          energy: s.energy,
+          explanation: s.name,
+        }),
+      }))
+      .filter((x) => x.a);
+    sections = cleaned.map((x, i) => ({
+      uid: "s" + Date.now() + Math.random().toString(36).slice(2, 6) + i,
+      name: x.name,
+      layers: JSON.parse(JSON.stringify(snap.layers)),
+      arrangement: x.a,
+      instruments: { ...snap.instruments },
+    }));
     if (!sections.length) throw new Error("AI sections were unusable.");
     renderTimeline();
     setStage("band");
@@ -1053,6 +1219,10 @@ function buildSongParts(occurrences, onEnd) {
   const totalSteps = occurrences.length * STEPS;
   currentTotalSteps = totalSteps;
 
+  const bpm = Math.max(70, Math.min(120, Math.round(occurrences[0].arrangement?.bpm) || BPM));
+  curStepDur = 60 / bpm / 4;
+  Tone.Transport.bpm.value = bpm;
+
   // gather all events per track across every occurrence
   const evs = {};
   occurrences.forEach((s, k) => {
@@ -1060,28 +1230,24 @@ function buildSongParts(occurrences, onEnd) {
     s.layers.forEach((l) => {
       (evs[l.id] = evs[l.id] || []).push(...l.notes.map((n) => ({ ...n, step: n.step + off })));
     });
-    const a = s.arrangement;
-    (evs.chords = evs.chords || []).push(...a.chords.map((c) => ({ ...c, step: c.step + off })));
-    (evs.bass = evs.bass || []).push(...a.bass.map((b) => ({ ...b, step: b.step + off })));
-    (evs.drums = evs.drums || []).push(
-      ...a.drums.filter((d) => ["kick", "snare", "hat"].includes(d.drum)).map((d) => ({ ...d, step: d.step + off }))
-    );
+    const audio = ensureAudio(s.arrangement);
+    (evs.chords = evs.chords || []).push(...audio.chords.map((c) => ({ ...c, step: c.step + off })));
+    (evs.bass = evs.bass || []).push(...audio.bass.map((b) => ({ ...b, step: b.step + off })));
+    (evs.drums = evs.drums || []).push(...audio.drums.map((d) => ({ ...d, step: d.step + off })));
   });
 
   Object.entries(evs).forEach(([id, events]) => {
     const part = new Tone.Part(
       (t, e) => {
         if (id === "drums") {
-          if (e.drum === "kick") drumSynths.kick.triggerAttackRelease("C1", "8n", t);
-          else if (e.drum === "snare") drumSynths.snare.triggerAttackRelease("16n", t);
-          else drumSynths.hat.triggerAttackRelease("32n", t);
+          playDrum(e.drum, t);
         } else if (id === "chords") {
-          voices[id]?.trigger(t, e.notes.map(midiName), e.durationSteps * STEP_DUR);
+          voices[id]?.trigger(t, e.notes.map(midiName), e.durationSteps * curStepDur);
         } else {
-          voices[id]?.trigger(t, [midiName(e.midi)], e.durationSteps * STEP_DUR);
+          voices[id]?.trigger(t, [midiName(e.midi)], e.durationSteps * curStepDur);
         }
       },
-      events.map((e) => ({ time: e.step * STEP_DUR, ...e }))
+      events.map((e) => ({ time: e.step * curStepDur, ...e }))
     );
     part.loop = false;
     part.mute = !!mutes[id];
@@ -1101,7 +1267,7 @@ function buildSongParts(occurrences, onEnd) {
   });
 
   // highlight the current section block, and stop at the end
-  const sectionDur = STEPS * STEP_DUR;
+  const sectionDur = STEPS * curStepDur;
   occurrences.forEach((s, k) => {
     Tone.Transport.schedule((time) => {
       Tone.Draw.schedule(() => highlightBlock(Math.floor(k / 2)), time);
@@ -1109,9 +1275,9 @@ function buildSongParts(occurrences, onEnd) {
   });
   Tone.Transport.schedule((time) => {
     Tone.Draw.schedule(() => finishSong(onEnd), time);
-  }, totalSteps * STEP_DUR + 0.05);
+  }, totalSteps * curStepDur + 0.05);
 
-  Tone.Transport.loopEnd = totalSteps * STEP_DUR + 0.1;
+  Tone.Transport.loopEnd = totalSteps * curStepDur + 0.1;
   startPulseLoop(totalSteps);
   Tone.Transport.start("+0.05");
   $("stopBtn").disabled = false;

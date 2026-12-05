@@ -25,6 +25,7 @@
       <button id="addLayerBtn" class="btn" disabled>➕ Add a layer</button>
       <button id="stopBtn" class="btn" disabled>⏹ Stop</button>
       <span id="status" class="status">Click “Start audio” first.</span>
+      <span class="master-vol">🔊 <input type="range" id="masterVol" min="-40" max="6" step="1" value="0" /><span id="masterVolVal">0dB</span></span>
     </section>
 
     <section id="explanation" class="explanation hidden"></section>
@@ -41,20 +42,24 @@
       <div class="card" id="card-melody">
         <h2>Melody <small>your hum</small></h2>
         <div class="inst-slot"></div>
+        <div class="vol-row"><input type="range" min="-40" max="6" step="1" value="-5" /><span class="vol-val">-5dB</span></div>
         <div class="card-body" id="melodyNotes">—</div>
       </div>
       <div class="card" id="card-chords">
         <h2>Chords <small id="keyLabel"></small></h2>
         <div class="inst-slot"></div>
+        <div class="vol-row"><input type="range" min="-40" max="6" step="1" value="-12" /><span class="vol-val">-12dB</span></div>
         <div class="card-body" id="chordInfo">—</div>
       </div>
       <div class="card" id="card-bass">
         <h2>Bass</h2>
         <div class="inst-slot"></div>
+        <div class="vol-row"><input type="range" min="-40" max="6" step="1" value="-8" /><span class="vol-val">-8dB</span></div>
         <div class="card-body" id="bassInfo">—</div>
       </div>
       <div class="card" id="card-drums">
         <h2>Drums</h2>
+        <div class="vol-row"><input type="range" min="-40" max="6" step="1" value="-5" /><span class="vol-val">-5dB</span></div>
         <div class="card-body" id="drumInfo">—</div>
       </div>
     </section>
