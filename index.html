@@ -58,6 +58,24 @@
         <div class="card-body" id="drumInfo">—</div>
       </div>
     </section>
+    <section class="songbar">
+      <label class="toggle"><input type="checkbox" id="autoTune" checked /> ✨ Auto-tune</label>
+      <select id="sectionName" class="inst-select section-select">
+        <option>Intro</option>
+        <option>Verse</option>
+        <option>Chorus</option>
+        <option>Bridge</option>
+        <option>Outro</option>
+      </select>
+      <button id="saveSectionBtn" class="btn" disabled>💾 Save as section</button>
+      <button id="makeSongBtn" class="btn" disabled>🤖 Make it a song</button>
+      <button id="playSongBtn" class="btn" disabled>▶ Play song</button>
+      <button id="downloadBtn" class="btn" disabled>⬇ Download song</button>
+    </section>
+
+    <section id="timeline" class="timeline">
+      <span class="timeline-empty">No sections yet — hum something, then save or generate a song.</span>
+    </section>
   </main>
 
   <script src="https://cdnjs.cloudflare.com/ajax/libs/tone/14.8.49/Tone.js"></script>

@@ -165,3 +165,73 @@ main { max-width: 960px; margin: 0 auto; display: grid; gap: 16px; }
   outline: none;
 }
 .inst-select:hover { border-color: var(--accent); }
+
+/* ---- Song bar + timeline ---- */
+.songbar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  background: var(--panel);
+  border: 1px solid #262c3d;
+  border-radius: var(--radius);
+  padding: 12px 16px;
+}
+
+.toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.9rem;
+  color: var(--text);
+  cursor: pointer;
+  user-select: none;
+}
+.toggle input { accent-color: var(--accent); width: 16px; height: 16px; cursor: pointer; }
+
+.section-select { width: auto; min-width: 110px; }
+
+.timeline {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-height: 56px;
+  background: var(--panel);
+  border: 1px solid #262c3d;
+  border-radius: var(--radius);
+  padding: 10px 14px;
+}
+
+.timeline-empty { color: var(--dim); font-size: 0.85rem; }
+
+.tl-block {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  background: var(--panel-2);
+  border: 1px solid #2c3348;
+  border-radius: 10px;
+  padding: 8px 10px;
+  cursor: pointer;
+  transition: border-color 0.2s ease, box-shadow 0.2s ease;
+}
+.tl-block:hover { border-color: #3a4360; }
+.tl-block .b-name { font-size: 0.85rem; font-weight: 600; }
+.tl-block .b-controls { display: flex; gap: 4px; }
+.tl-block .b-controls button {
+  background: transparent;
+  border: none;
+  color: var(--dim);
+  cursor: pointer;
+  font-size: 0.75rem;
+  padding: 2px 4px;
+  border-radius: 4px;
+}
+.tl-block .b-controls button:hover:not(:disabled) { color: var(--text); background: #2c3348; }
+.tl-block .b-controls button:disabled { opacity: 0.3; cursor: not-allowed; }
+
+.tl-block.playing {
+  border-color: var(--accent-2);
+  box-shadow: 0 0 16px rgba(34, 211, 238, 0.4);
+}

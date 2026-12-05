@@ -46,6 +46,13 @@ let fallbackSynth = null;
 let drumSynths = null;
 const samplerCache = new Map(); // instrument -> {sampler, ready}
 
+// ---- Song builder state ----
+let autoTuneOn = true;
+let sections = []; // [{uid, name, layers, arrangement, instruments}]
+let songMode = false;
+let currentTotalSteps = STEPS; // STEPS in loop mode, more when playing the full song
+let activeRecorder = null;
+
 const $ = (id) => document.getElementById(id);
 const NOTE_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
 const midiName = (m) => `${NOTE_NAMES[m % 12]}${Math.floor(m / 12) - 1}`;
@@ -302,11 +309,13 @@ async function hum() {
     if (notes.length === 0) return;
     if (layers[0]) {
       layers[0].notes = notes; // re-hum keeps the chosen instrument
+      layers[0].rawNotes = notes.map((n) => ({ ...n }));
     } else {
       layers[0] = {
         id: "melody",
         name: "Melody",
         notes,
+        rawNotes: notes.map((n) => ({ ...n })),
         instrument: $("card-melody")?.querySelector(".inst-select")?.value || DEFAULTS.melody,
       };
       trackInstr.melody = layers[0].instrument;
@@ -346,6 +355,7 @@ async function addLayer() {
       id: "layer-" + ++layerCounter,
       name: `Layer ${layers.length + 1}`,
       notes,
+      rawNotes: notes.map((n) => ({ ...n })),
       instrument: LAYER_DEFAULTS[layers.length - 1] || "trumpet",
     };
     layers.push(layer);
@@ -527,6 +537,7 @@ async function arrange(mood = null) {
     setStage("band");
 
     if (mood && result.instruments) applyInstrumentChoices(result.instruments);
+    applyAutoTune();
     play();
     $("explanation").textContent = `🤖 ${result.key || ""} — ${result.explanation || ""}`;
     $("explanation").classList.remove("hidden");
@@ -534,6 +545,7 @@ async function arrange(mood = null) {
     ["chords", "bass", "drums"].forEach(updateCardInfo);
     setMoodButtons(true);
     setRecordingUI(false);
+    updateSongUI();
     status("Playing your band. Click cards to mute/unmute.");
   } catch (err) {
     status(err.message || "AI arranging failed.", true);
@@ -571,6 +583,9 @@ function disposeParts() {
     pulseLoop.dispose();
     pulseLoop = null;
   }
+  // drop any pending full-song schedule callbacks (section highlights, end-of-song)
+  Tone.Transport.cancel(0);
+  songMode = false;
 }
 
 function makePart(trackId, events, cb) {
@@ -585,6 +600,8 @@ function makePart(trackId, events, cb) {
 // a = arrangement; null plays just the hummed layers (preview while the AI works)
 function play(a = arrangement) {
   disposeParts();
+  songMode = false;
+  currentTotalSteps = STEPS;
   Tone.Transport.position = 0;
   activeSteps = {};
 
@@ -633,16 +650,7 @@ function play(a = arrangement) {
   Tone.Transport.loop = true;
   Tone.Transport.loopStart = 0;
   Tone.Transport.loopEnd = STEPS * STEP_DUR;
-  pulseLoop = new Tone.Loop((time) => {
-    Tone.Draw.schedule(() => {
-      const step = Math.floor(Tone.Transport.progress * STEPS) % STEPS;
-      Object.keys(activeSteps).forEach((trackId) => {
-        const card = $(`card-${trackId}`);
-        if (!card) return;
-        card.classList.toggle("pulse", !mutes[trackId] && activeSteps[trackId].has(step));
-      });
-    }, time);
-  }, "16n").start(0);
+  startPulseLoop(STEPS);
 
   Tone.Transport.start("+0.05");
   $("stopBtn").disabled = false;
@@ -650,9 +658,28 @@ function play(a = arrangement) {
 
 function stopPlayback() {
   Tone.Transport.stop();
-  Tone.Transport.position = 0;
+  Tone.Transport.cancel(0); // clear pending song callbacks
+  songMode = false;
+  clearBlockHighlight();
   document.querySelectorAll(".card").forEach((c) => c.classList.remove("pulse"));
   $("stopBtn").disabled = true;
+  if (activeRecorder) {
+    const rec = activeRecorder;
+    activeRecorder = null;
+    rec.stop().then((blob) => {
+      rec.dispose();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "my-soloband-song.webm";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
+      status("Stopped early — downloaded what was recorded so far.");
+    });
+    return;
+  }
   status("Stopped. Hum again or pick a mood.");
 }
 
@@ -692,14 +719,29 @@ window.SoloBand = {
     trackInstr,
     voices: Object.fromEntries(Object.entries(voices).map(([k, v]) => [k, v?.instrument])),
     samplers: [...samplerCache.keys()],
-    layers: layers.map((l) => ({ id: l.id, instrument: l.instrument, notes: l.notes.length })),
+    layers: layers.map((l) => ({
+      id: l.id,
+      instrument: l.instrument,
+      notesMidis: l.notes.map((n) => n.midi),
+      rawMidis: (l.rawNotes || []).map((n) => n.midi),
+    })),
     arrangementInstruments: arrangement?.instruments,
+    key: arrangement?.key,
+    sections: sections.map((s) => s.name),
+    songMode,
+    autoTuneOn,
   }),
+  debugTune: function (midis) {
+    if (!layers[0]) return status("Run testMelody first", true);
+    layers[0].rawNotes = midis.map((m, i) => ({ step: i * 4, midi: m, durationSteps: 4 }));
+    applyAutoTune();
+    play();
+    return window.SoloBand.debug().layers[0];
+  },
   async testMelody() {
     await start();
     if (!layers[0]) {
       layers[0] = { id: "melody", name: "Melody", notes: [], instrument: DEFAULTS.melody };
-      attachInstrumentSelect($("card-melody"), "melody", DEFAULTS.melody);
     }
     layers[0].notes = [
       { step: 0, midi: 64, durationSteps: 2 },
@@ -710,6 +752,7 @@ window.SoloBand = {
       { step: 16, midi: 65, durationSteps: 4 },
       { step: 20, midi: 64, durationSteps: 4 },
     ];
+    layers[0].rawNotes = layers[0].notes.map((n) => ({ ...n }));
     updateCardInfo("melody");
     setStage("notes");
     await arrange();
@@ -727,6 +770,7 @@ window.SoloBand = {
       id: "layer-" + ++layerCounter,
       name: `Layer ${layers.length + 1}`,
       notes,
+      rawNotes: notes.map((n) => ({ ...n })),
       instrument: LAYER_DEFAULTS[layers.length - 1] || "trumpet",
     };
     layers.push(layer);
@@ -736,3 +780,375 @@ window.SoloBand = {
     await arrange();
   },
 };
+
+// ---- 1. Auto-tune to key ----
+const RANGES = {
+  "violin": [60, 84], "cello": [36, 60], "piano": [24, 96], "flute": [60, 84],
+  "saxophone": [48, 72], "trumpet": [55, 79], "guitar-acoustic": [40, 64],
+  "guitar-electric": [40, 64], "bass-electric": [28, 52],
+};
+
+function parseKey(keyStr) {
+  const m = /([A-G])([#b]?)\s*(major|minor)/i.exec(keyStr || "");
+  if (!m) return null;
+  let pc = NOTE_NAMES.indexOf(m[1].toUpperCase() + (m[2] === "#" ? "#" : ""));
+  if (m[2] === "b") pc = (pc + 11) % 12;
+  const scale = /minor/i.test(m[3]) ? [0, 2, 3, 5, 7, 8, 10] : [0, 2, 4, 5, 7, 9, 11];
+  return { pc, scale };
+}
+
+function snapToScale(midi, key) {
+  const rel = (((midi - key.pc) % 12) + 12) % 12;
+  if (key.scale.includes(rel)) return midi;
+  let bestOff = 0, bestAbs = 99;
+  for (const s of key.scale) {
+    const off = (((s - rel + 18) % 12) - 6); // -6..5
+    const abs = Math.abs(off);
+    if (abs < bestAbs || (abs === bestAbs && off > bestOff)) { bestAbs = abs; bestOff = off; }
+  }
+  return midi + bestOff;
+}
+
+function fitOctaves(notes, inst) {
+  const [lo, hi] = RANGES[inst] || [48, 84];
+  const avg = notes.reduce((a, n) => a + n.midi, 0) / notes.length;
+  const shift = 12 * Math.round(((lo + hi) / 2 - avg) / 12);
+  return notes.map((n) => ({ ...n, midi: Math.max(24, Math.min(96, n.midi + shift)) }));
+}
+
+function applyAutoTune() {
+  const key = arrangement?.key ? parseKey(arrangement.key) : null;
+  layers.forEach((l) => {
+    const raw = l.rawNotes || l.notes;
+    if (autoTuneOn && key) {
+      l.notes = fitOctaves(raw.map((n) => ({ ...n, midi: snapToScale(n.midi, key) })), l.instrument);
+    } else {
+      l.notes = raw.map((n) => ({ ...n }));
+    }
+    updateCardInfo(l.id);
+  });
+}
+
+$("autoTune").addEventListener("change", (e) => {
+  autoTuneOn = e.target.checked;
+  if (layers.length) {
+    applyAutoTune();
+    play();
+    status(autoTuneOn ? "✨ Auto-tune on — notes snapped to the key." : "Auto-tune off — raw hum.");
+  }
+});
+
+// ---- 2. Song builder: sections + timeline ----
+function snapshotSection(name) {
+  return {
+    uid: "s" + Date.now() + Math.random().toString(36).slice(2, 6),
+    name,
+    layers: JSON.parse(JSON.stringify(layers)),
+    arrangement: JSON.parse(JSON.stringify(arrangement)),
+    instruments: { melody: trackInstr.melody, chords: trackInstr.chords, bass: trackInstr.bass },
+  };
+}
+
+function renderTimeline() {
+  const el = $("timeline");
+  el.innerHTML = "";
+  if (!sections.length) {
+    const empty = document.createElement("span");
+    empty.className = "timeline-empty";
+    empty.textContent = "No sections yet — hum something, then save or generate a song.";
+    el.appendChild(empty);
+    updateSongUI();
+    return;
+  }
+  sections.forEach((s, i) => {
+    const block = document.createElement("div");
+    block.className = "tl-block";
+    block.dataset.uid = s.uid;
+    block.innerHTML = `<span class="b-name">${s.name}</span><span class="b-controls"></span>`;
+    const controls = block.querySelector(".b-controls");
+    const mk = (label, title, fn, disabled) => {
+      const b = document.createElement("button");
+      b.textContent = label;
+      b.title = title;
+      b.disabled = !!disabled;
+      b.addEventListener("click", (e) => { e.stopPropagation(); fn(); });
+      return b;
+    };
+    controls.appendChild(mk("◀", "Move left", () => moveSection(i, -1), i === 0));
+    controls.appendChild(mk("×", "Remove", () => removeSection(s.uid), false));
+    controls.appendChild(mk("▶", "Move right", () => moveSection(i, 1), i === sections.length - 1));
+    block.addEventListener("click", () => loadSection(s.uid));
+    el.appendChild(block);
+  });
+  updateSongUI();
+}
+
+function moveSection(i, dir) {
+  const j = i + dir;
+  if (j < 0 || j >= sections.length) return;
+  [sections[i], sections[j]] = [sections[j], sections[i]];
+  renderTimeline();
+}
+
+function removeSection(uid) {
+  sections = sections.filter((s) => s.uid !== uid);
+  renderTimeline();
+  status("Section removed.");
+}
+
+function loadSection(uid) {
+  const s = sections.find((x) => x.uid === uid);
+  if (!s) return;
+  layers = JSON.parse(JSON.stringify(s.layers));
+  arrangement = JSON.parse(JSON.stringify(s.arrangement));
+  trackInstr = { chords: s.instruments.chords, bass: s.instruments.bass };
+  document.querySelectorAll(".card[id^='card-layer-']").forEach((c) => c.remove());
+  layers.forEach((l) => {
+    if (l.id === "melody") {
+      const sel = $("card-melody")?.querySelector(".inst-select");
+      if (sel) sel.value = l.instrument;
+    } else {
+      createLayerCard(l);
+    }
+    trackInstr[l.id] = l.instrument;
+    updateCardInfo(l.id);
+  });
+  ["chords", "bass"].forEach((id) => {
+    const sel = $(`card-${id}`)?.querySelector(".inst-select");
+    if (sel) sel.value = trackInstr[id];
+  });
+  ["chords", "bass", "drums"].forEach(updateCardInfo);
+  $("keyLabel").textContent = arrangement.key || "";
+  applyAutoTune();
+  renderTimeline();
+  play();
+  status(`Loaded section: ${s.name}`);
+}
+
+function updateSongUI() {
+  $("saveSectionBtn").disabled = !layers.length || recording;
+  $("makeSongBtn").disabled = !layers.length || !arrangement || recording;
+  const has = sections.length > 0;
+  $("playSongBtn").disabled = !has;
+  $("downloadBtn").disabled = !has || recording;
+}
+
+$("saveSectionBtn").addEventListener("click", () => {
+  if (!layers.length || !arrangement) { status("Hum a melody and get an arrangement first.", true); return; }
+  const name = $("sectionName").value;
+  sections.push(snapshotSection(name));
+  renderTimeline();
+  status(`Saved “${name}” — ${sections.length} section(s) in the timeline.`);
+});
+
+// ---- 3. AI "make it a song" ----
+function buildSongPrompt() {
+  const seed = {
+    key: arrangement.key,
+    chords: arrangement.chords,
+    bass: arrangement.bass,
+    drums: arrangement.drums,
+  };
+  return `You are a song producer. The user hummed these layers and has a working 2-bar section (the "seed"):
+
+Hummed layers: ${JSON.stringify(layers.map((l) => ({ instrument: l.instrument, notes: l.notes })))}
+Seed section: ${JSON.stringify(seed)}
+
+Write a full song structure reusing the user's hummed layers. Return ONLY JSON:
+{"explanation": "one sentence", "sections": [
+  {"name": "Intro",   "chords": [...], "bass": [...], "drums": []},
+  {"name": "Verse",   "chords": [...], "bass": [...], "drums": [...]},
+  {"name": "Chorus",  "chords": [...], "bass": [...], "drums": [...]},
+  {"name": "Bridge",  "chords": [...], "bass": [...], "drums": [...]},
+  {"name": "Outro",   "chords": [...], "bass": [...], "drums": [...]}
+]}
+
+Rules:
+- Exactly these 5 section names, in this order.
+- Same format as the seed: 16th steps in a 32-step, 2-bar loop at 90 BPM; chords entries {"step": int, "notes": [3-4 MIDI notes 48-84], "durationSteps": int}; bass {"step": int, "midi": 28-48, "durationSteps": int}; drums {"step": int, "drum": "kick"|"snare"|"hat"}.
+- Intro: sparse, NO drums. Verse: gentle groove. Chorus: bigger — busier drums, fuller chords. Bridge: different chords/progression. Outro: wind down.
+- Stay in the seed's key; keep chords and bass aligned.`;
+}
+
+async function makeSong() {
+  if (!layers.length || !arrangement) { status("Hum a melody and get an arrangement first.", true); return; }
+  status("🤖 Making it a song…");
+  setStage("ai");
+  try {
+    let result;
+    try {
+      result = await callGemini(buildSongPrompt());
+    } catch {
+      result = await callGemini(buildSongPrompt()); // retry once
+    }
+    if (!Array.isArray(result.sections) || result.sections.length === 0) {
+      throw new Error("AI returned no sections.");
+    }
+    const snap = snapshotSection("seed");
+    sections = result.sections
+      .filter((s) => Array.isArray(s.chords) && s.chords.length && Array.isArray(s.bass) && s.bass.length && Array.isArray(s.drums))
+      .map((s) => ({
+        uid: "s" + Date.now() + Math.random().toString(36).slice(2, 6),
+        name: s.name,
+        layers: JSON.parse(JSON.stringify(snap.layers)),
+        arrangement: { key: arrangement.key, chords: s.chords, bass: s.bass, drums: s.drums },
+        instruments: { ...snap.instruments },
+      }));
+    if (!sections.length) throw new Error("AI sections were unusable.");
+    renderTimeline();
+    setStage("band");
+    if (result.explanation) {
+      $("explanation").textContent = `🤖 ${result.explanation}`;
+      $("explanation").classList.remove("hidden");
+    }
+    status(`Song created — ${sections.length} sections in the timeline. ▶ Play song or ⬇ download it.`);
+  } catch (err) {
+    status(err.message || "AI song creation failed.", true);
+  }
+}
+
+$("makeSongBtn").addEventListener("click", makeSong);
+
+// ---- 4. Play full song ----
+function startPulseLoop(totalSteps) {
+  if (pulseLoop) { pulseLoop.stop(); pulseLoop.dispose(); }
+  pulseLoop = new Tone.Loop((time) => {
+    Tone.Draw.schedule(() => {
+      const step = Math.floor(Tone.Transport.progress * totalSteps) % totalSteps;
+      Object.keys(activeSteps).forEach((trackId) => {
+        const card = $(`card-${trackId}`);
+        if (!card) return;
+        card.classList.toggle("pulse", !mutes[trackId] && activeSteps[trackId].has(step));
+      });
+    }, time);
+  }, "16n").start(0);
+}
+
+function highlightBlock(index) {
+  document.querySelectorAll(".tl-block").forEach((b, i) => b.classList.toggle("playing", i === index));
+}
+
+function clearBlockHighlight() {
+  document.querySelectorAll(".tl-block").forEach((b) => b.classList.remove("playing"));
+}
+
+function finishSong(onEnd) {
+  Tone.Transport.stop();
+  clearBlockHighlight();
+  document.querySelectorAll(".card").forEach((c) => c.classList.remove("pulse"));
+  $("stopBtn").disabled = true;
+  songMode = false;
+  status("Song finished.");
+  const cb = onEnd;
+  if (cb) cb();
+}
+
+function buildSongParts(occurrences, onEnd) {
+  disposeParts();
+  songMode = true;
+  Tone.Transport.stop();
+  Tone.Transport.position = 0;
+  Tone.Transport.loop = false;
+  activeSteps = {};
+  const totalSteps = occurrences.length * STEPS;
+  currentTotalSteps = totalSteps;
+
+  // gather all events per track across every occurrence
+  const evs = {};
+  occurrences.forEach((s, k) => {
+    const off = k * STEPS;
+    s.layers.forEach((l) => {
+      (evs[l.id] = evs[l.id] || []).push(...l.notes.map((n) => ({ ...n, step: n.step + off })));
+    });
+    const a = s.arrangement;
+    (evs.chords = evs.chords || []).push(...a.chords.map((c) => ({ ...c, step: c.step + off })));
+    (evs.bass = evs.bass || []).push(...a.bass.map((b) => ({ ...b, step: b.step + off })));
+    (evs.drums = evs.drums || []).push(
+      ...a.drums.filter((d) => ["kick", "snare", "hat"].includes(d.drum)).map((d) => ({ ...d, step: d.step + off }))
+    );
+  });
+
+  Object.entries(evs).forEach(([id, events]) => {
+    const part = new Tone.Part(
+      (t, e) => {
+        if (id === "drums") {
+          if (e.drum === "kick") drumSynths.kick.triggerAttackRelease("C1", "8n", t);
+          else if (e.drum === "snare") drumSynths.snare.triggerAttackRelease("16n", t);
+          else drumSynths.hat.triggerAttackRelease("32n", t);
+        } else if (id === "chords") {
+          voices[id]?.trigger(t, e.notes.map(midiName), e.durationSteps * STEP_DUR);
+        } else {
+          voices[id]?.trigger(t, [midiName(e.midi)], e.durationSteps * STEP_DUR);
+        }
+      },
+      events.map((e) => ({ time: e.step * STEP_DUR, ...e }))
+    );
+    part.loop = false;
+    part.mute = !!mutes[id];
+    part.start(0);
+    parts[id] = part;
+    activeSteps[id] = new Set(events.flatMap((e) => rangeSteps(e.step, e.durationSteps)));
+  });
+
+  // voices: first occurrence decides each track's instrument
+  const instFor = {};
+  occurrences[0].layers.forEach((l) => (instFor[l.id] = l.instrument));
+  instFor.chords = occurrences[0].instruments.chords;
+  instFor.bass = occurrences[0].instruments.bass;
+  Object.entries(instFor).forEach(([id, inst]) => {
+    trackInstr[id] = inst;
+    if (!voices[id] || voices[id].instrument !== inst) setInstrument(id, inst);
+  });
+
+  // highlight the current section block, and stop at the end
+  const sectionDur = STEPS * STEP_DUR;
+  occurrences.forEach((s, k) => {
+    Tone.Transport.schedule((time) => {
+      Tone.Draw.schedule(() => highlightBlock(Math.floor(k / 2)), time);
+    }, k * sectionDur);
+  });
+  Tone.Transport.schedule((time) => {
+    Tone.Draw.schedule(() => finishSong(onEnd), time);
+  }, totalSteps * STEP_DUR + 0.05);
+
+  Tone.Transport.loopEnd = totalSteps * STEP_DUR + 0.1;
+  startPulseLoop(totalSteps);
+  Tone.Transport.start("+0.05");
+  $("stopBtn").disabled = false;
+}
+
+async function playSong(onEnd = null) {
+  if (!sections.length) { status("Save or generate sections first.", true); return; }
+  const occurrences = sections.flatMap((s) => [s, s]); // each section plays 2x (4 bars)
+  buildSongParts(occurrences, onEnd);
+  status("▶ Playing full song…");
+}
+
+$("playSongBtn").addEventListener("click", () => playSong());
+
+// ---- 5. Export ----
+async function downloadSong() {
+  if (!sections.length) { status("Nothing to export yet.", true); return; }
+  status("⏺ Recording the full song…");
+  const rec = new Tone.Recorder();
+  Tone.Destination.connect(rec);
+  rec.start(); // don't await: in Tone 14.8 this promise resolves late, recording starts immediately
+  await sleep(150);
+  activeRecorder = rec;
+  await playSong(async () => {
+    activeRecorder = null;
+    const blob = await rec.stop();
+    rec.dispose();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "my-soloband-song.webm";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 5000);
+    status("⬇ Song downloaded as my-soloband-song.webm.");
+  });
+}
+
+$("downloadBtn").addEventListener("click", downloadSong);
