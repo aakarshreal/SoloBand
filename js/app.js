@@ -68,6 +68,8 @@ const samplerCache = new Map(); // "instrument|trackId" -> {sampler, ready}
 let autoTuneOn = true;
 let sections = []; // [{uid, name, layers, arrangement, instruments}]
 let songMode = false;
+let songOccurrences = null; // flat [section, section, ...] while a full song plays
+let songEndCb = null;
 let currentTotalSteps = STEPS; // STEPS in loop mode, more when playing the full song
 let activeRecorder = null;
 
@@ -278,6 +280,19 @@ async function setInstrument(trackId, instrument) {
   trackInstr[trackId] = instrument;
   const track = getTrack(trackId);
   if (track) track.instrument = instrument;
+  // keep every section's copy of this layer (and the chords/bass picks) in step
+  if (sections.length) {
+    sections.forEach((s) => {
+      s.layers.forEach((l) => {
+        if (l.id === trackId) l.instrument = instrument;
+      });
+      if (trackId === "chords" && s.instruments.chords) s.instruments.chords = instrument;
+      if (trackId === "bass" && s.instruments.bass) s.instruments.bass = instrument;
+    });
+  }
+  document.querySelectorAll(`.inst-select[data-track="${trackId}"]`).forEach((s) => {
+    if (s.value !== instrument) s.value = instrument;
+  });
   if (voices[trackId]?.dispose) voices[trackId].dispose();
   voices[trackId] = { instrument: instrument + " (loading)", ...fallbackVoice(trackId) }; // keep sound going while samples load
   showCardLoading(trackId, instrument);
@@ -520,6 +535,7 @@ function attachInstrumentSelect(card, trackId, current) {
   slot.innerHTML = "";
   const sel = document.createElement("select");
   sel.className = "inst-select";
+  sel.dataset.track = trackId;
   INSTRUMENT_LIST.forEach((i) => {
     const o = document.createElement("option");
     o.value = i;
@@ -532,22 +548,34 @@ function attachInstrumentSelect(card, trackId, current) {
   slot.appendChild(sel);
 }
 
+// one shared setter drives every slider (cards + studio lanes) for a track
+function setTrackVolume(trackId, db) {
+  if (!audioStarted) return;
+  getTrackVol(trackId).volume.rampTo(db, 0.05);
+  document.querySelectorAll(`.vol-slider[data-track="${trackId}"]`).forEach((s) => {
+    s.value = db;
+    const label = s.parentElement.querySelector(".vol-val");
+    if (label) label.textContent = `${Math.round(db)}dB`;
+  });
+}
+
+document.addEventListener("input", (e) => {
+  if (e.target.classList?.contains("vol-slider")) setTrackVolume(e.target.dataset.track, Number(e.target.value));
+});
+
 function attachVolumeSlider(card, trackId) {
   const row = card.querySelector(".vol-row");
   if (!row || !audioStarted) return;
   const slider = row.querySelector("input");
-  const label = row.querySelector(".vol-val");
+  slider.classList.add("vol-slider");
+  slider.dataset.track = trackId;
   const init = getTrackVol(trackId).volume.value;
   slider.value = init;
-  label.textContent = `${Math.round(init)}dB`;
+  const label = row.querySelector(".vol-val");
+  if (label) label.textContent = `${Math.round(init)}dB`;
   ["click", "mousedown", "touchstart"].forEach((ev) =>
     slider.addEventListener(ev, (e) => e.stopPropagation())
   );
-  slider.addEventListener("input", () => {
-    const v = Number(slider.value);
-    getTrackVol(trackId).volume.rampTo(v, 0.05);
-    label.textContent = `${Math.round(v)}dB`;
-  });
 }
 
 function showCardLoading(trackId, instrument) {
@@ -557,7 +585,10 @@ function showCardLoading(trackId, instrument) {
 
 // everything the theory engine derives for an arrangement, cached on it
 function ensureAudio(a) {
-  if (!a._audio) a._audio = buildArrangementAudio(a);
+  if (!a._audio) {
+    a._audio = buildArrangementAudio(a);
+    if (Array.isArray(a.drumOverrides)) a._audio.drums = a.drumOverrides.map((d) => ({ ...d }));
+  }
   return a._audio;
 }
 
@@ -698,6 +729,7 @@ async function arrange(mood = null) {
     const clean = normalizeArrangement(result);
     if (!clean) throw new Error("AI returned an unusable arrangement.");
     arrangement = clean;
+    loadedSectionUid = null;
     setStage("band");
 
     if (mood) applyInstrumentChoices(clean.instruments);
@@ -710,6 +742,7 @@ async function arrange(mood = null) {
     setMoodButtons(true);
     setRecordingUI(false);
     updateSongUI();
+    if (studioOpen) renderStudio();
     status("Playing your band. Click cards to mute/unmute.");
   } catch (err) {
     status(err.message || "AI arranging failed.", true);
@@ -765,6 +798,8 @@ function makePart(trackId, events, cb) {
 function play(a = arrangement) {
   disposeParts();
   songMode = false;
+  songOccurrences = null;
+  songEndCb = null;
   currentTotalSteps = STEPS;
   Tone.Transport.position = 0;
   activeSteps = {};
@@ -816,12 +851,15 @@ function play(a = arrangement) {
 
   Tone.Transport.start("+0.05");
   $("stopBtn").disabled = false;
+  if (studioOpen) renderStudio();
 }
 
 function stopPlayback() {
   Tone.Transport.stop();
   Tone.Transport.cancel(0); // clear pending song callbacks
   songMode = false;
+  songOccurrences = null;
+  songEndCb = null;
   clearBlockHighlight();
   document.querySelectorAll(".card").forEach((c) => c.classList.remove("pulse"));
   $("stopBtn").disabled = true;
@@ -852,6 +890,8 @@ function toggleMute(trackId) {
   parts[trackId].mute = mutes[trackId];
   const card = $(`card-${trackId}`);
   card.classList.toggle("muted", mutes[trackId]);
+  const laneBtn = document.querySelector(`.lane-mute[data-track="${trackId}"]`);
+  if (laneBtn) laneBtn.classList.toggle("active", mutes[trackId]);
   if (mutes[trackId]) card.classList.remove("pulse");
 }
 
@@ -900,6 +940,8 @@ window.SoloBand = {
     drumVoicesLoaded: !!(drumVoices && drumVoices.kick),
     sections: sections.map((s) => s.name),
     songMode,
+    studioOpen,
+    editor,
     autoTuneOn,
   }),
   debugTune: function (midis) {
@@ -1017,6 +1059,7 @@ function renderTimeline() {
     empty.textContent = "No sections yet — hum something, then save or generate a song.";
     el.appendChild(empty);
     updateSongUI();
+    if (studioOpen) renderStudio();
     return;
   }
   sections.forEach((s, i) => {
@@ -1040,6 +1083,7 @@ function renderTimeline() {
     el.appendChild(block);
   });
   updateSongUI();
+  if (studioOpen) renderStudio();
 }
 
 function moveSection(i, dir) {
@@ -1058,6 +1102,7 @@ function removeSection(uid) {
 function loadSection(uid) {
   const s = sections.find((x) => x.uid === uid);
   if (!s) return;
+  loadedSectionUid = uid;
   layers = JSON.parse(JSON.stringify(s.layers));
   arrangement = JSON.parse(JSON.stringify(s.arrangement));
   trackInstr = { chords: s.instruments.chords, bass: s.instruments.bass };
@@ -1187,6 +1232,7 @@ function startPulseLoop(totalSteps) {
         if (!card) return;
         card.classList.toggle("pulse", !mutes[trackId] && activeSteps[trackId].has(step));
       });
+      positionPlayhead(); // cosmetic — fine to skip when the tab is backgrounded
     }, time);
   }, "16n").start(0);
 }
@@ -1213,6 +1259,8 @@ function finishSong(onEnd) {
 function buildSongParts(occurrences, onEnd) {
   disposeParts();
   songMode = true;
+  songOccurrences = occurrences;
+  songEndCb = onEnd || null;
   Tone.Transport.stop();
   Tone.Transport.position = 0;
   Tone.Transport.loop = false;
@@ -1284,6 +1332,7 @@ function buildSongParts(occurrences, onEnd) {
   startPulseLoop(totalSteps);
   Tone.Transport.start("+0.05");
   $("stopBtn").disabled = false;
+  if (studioOpen) renderStudio();
 }
 
 async function playSong(onEnd = null) {
@@ -1321,3 +1370,734 @@ async function downloadSong() {
 }
 
 $("downloadBtn").addEventListener("click", downloadSong);
+
+// ======================================================================
+// STUDIO VIEW — canvas timeline + per-section editors
+// ======================================================================
+let studioOpen = false;
+let editor = null; // {trackId, kind: 'layer'|'chords'|'bass'|'drums', secIdx}
+let loadedSectionUid = null; // which timeline section the loop-mode playhead follows
+let regenBusy = false;
+const undoStack = [];
+const RULER_H = 26;
+const LANE_H = 64;
+const PX_PER_BAR = 110;
+const SECTION_COLORS = ["#7c5cff", "#22d3ee", "#f472b6", "#fbbf24", "#34d399", "#fb923c", "#a78bfa", "#60a5fa"];
+const CELL_W = 26;
+const CELL_H = 20;
+
+const stripAudio = (a) => {
+  if (!a) return a;
+  const { _audio, ...rest } = a;
+  return rest;
+};
+
+function pushUndo() {
+  undoStack.push(
+    JSON.stringify({
+      sections: sections.map((s) => ({ ...s, arrangement: stripAudio(s.arrangement) })),
+      layers: JSON.parse(JSON.stringify(layers)),
+      arrangement: stripAudio(arrangement),
+      trackInstr: { ...trackInstr },
+    })
+  );
+  if (undoStack.length > 40) undoStack.shift();
+}
+
+function undo() {
+  const snap = undoStack.pop();
+  if (!snap) { status("Nothing to undo."); return; }
+  const st = JSON.parse(snap);
+  sections = st.sections;
+  layers = st.layers;
+  arrangement = st.arrangement;
+  trackInstr = st.trackInstr;
+  // keep the editor open if its section survived the undo
+  if (editor && !studioSections().find((s) => s.idx === editor.secIdx)) closeEditor();
+  // sections were replaced with fresh objects — retarget the song occurrences
+  if (songMode && sections.length) {
+    songOccurrences = sections.flatMap((s) => [s, s]);
+    if (Tone.Transport.state === "started") {
+      // schedule callbacks (highlights/end) are stale after structural changes
+      stopPlayback();
+      playSong(songEndCb || undefined);
+    }
+  } else if (!sections.length && songMode) {
+    stopPlayback();
+  }
+  Object.entries(trackInstr).forEach(([id, inst]) => {
+    if (!voices[id] || voices[id].instrument !== inst) setInstrument(id, inst);
+  });
+  Object.keys(parts).forEach(rebuildTrackEvents);
+  if (layers[0]) updateCardInfo("melody");
+  ["chords", "bass", "drums"].forEach(updateCardInfo);
+  if (arrangement) $("keyLabel").textContent = arrangement.key || "";
+  layers.forEach((l) => updateCardInfo(l.id));
+  renderTimeline();
+  if (studioOpen) renderStudio();
+  status("Undone.");
+}
+
+window.addEventListener("keydown", (e) => {
+  if ((e.metaKey || e.ctrlKey) && !e.shiftKey && e.key.toLowerCase() === "z") {
+    const tag = document.activeElement?.tagName;
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+    e.preventDefault();
+    undo();
+  }
+});
+
+// ---- events for one track, in loop or song mode (used to rebuild Parts live) ----
+function trackEventsFor(trackId) {
+  if (songMode && songOccurrences) {
+    const evs = [];
+    songOccurrences.forEach((s, k) => {
+      const off = k * STEPS;
+      const audio = ensureAudio(s.arrangement);
+      if (trackId === "chords") audio.chords.forEach((c) => evs.push({ ...c, step: c.step + off }));
+      else if (trackId === "bass") audio.bass.forEach((b) => evs.push({ ...b, step: b.step + off }));
+      else if (trackId === "drums") audio.drums.forEach((d) => evs.push({ ...d, step: d.step + off }));
+      else {
+        const l = s.layers.find((x) => x.id === trackId);
+        if (l) l.notes.forEach((n) => evs.push({ ...n, step: n.step + off }));
+      }
+    });
+    return evs;
+  }
+  if (trackId === "chords") return arrangement ? ensureAudio(arrangement).chords : [];
+  if (trackId === "bass") return arrangement ? ensureAudio(arrangement).bass : [];
+  if (trackId === "drums") return arrangement ? ensureAudio(arrangement).drums : [];
+  const l = getTrack(trackId);
+  return l ? l.notes : [];
+}
+
+// swap a Part's events in place — Transport keeps running, edits land on the next pass
+function rebuildTrackEvents(trackId) {
+  const part = parts[trackId];
+  if (!part) return;
+  part.clear();
+  const evs = trackEventsFor(trackId);
+  evs.forEach((e) => part.add(e.step * curStepDur, e));
+  activeSteps[trackId] = new Set(evs.flatMap((e) => rangeSteps(e.step, e.durationSteps)));
+}
+
+function previewNote(trackId, midi) {
+  voices[trackId]?.trigger(Tone.now(), [midiName(midi)], 0.3);
+}
+
+// when a section is loaded and loop-playing, mirror its edits into the live data
+function syncSectionToLive(secIdx) {
+  if (songMode || !sections.length) return false;
+  const s = sections[secIdx];
+  if (!s || s.uid !== loadedSectionUid) return false;
+  layers = JSON.parse(JSON.stringify(s.layers));
+  arrangement = JSON.parse(JSON.stringify(stripAudio(s.arrangement)));
+  trackInstr = {
+    chords: s.instruments.chords,
+    bass: s.instruments.bass,
+    ...Object.fromEntries(layers.map((l) => [l.id, l.instrument])),
+  };
+  return true;
+}
+
+// ---- Band / Studio toggle ----
+function setView(studio) {
+  studioOpen = studio;
+  document.querySelector(".cards").classList.toggle("hidden", studio);
+  $("studio").classList.toggle("hidden", !studio);
+  $("viewBandBtn").classList.toggle("active", !studio);
+  $("viewStudioBtn").classList.toggle("active", studio);
+  if (studio) renderStudio();
+  else closeEditor();
+}
+
+$("viewBandBtn").addEventListener("click", () => setView(false));
+$("viewStudioBtn").addEventListener("click", () => setView(true));
+
+// ---- data views over sections (or the live loop when no song exists) ----
+function studioSections() {
+  if (sections.length) {
+    return sections.map((s, i) => ({ idx: i, name: s.name, layers: s.layers, arrangement: s.arrangement, live: false }));
+  }
+  if (arrangement) return [{ idx: -1, name: "Loop", layers, arrangement, live: true }];
+  return [];
+}
+
+function studioTracks() {
+  const seen = [];
+  studioSections().forEach((s) =>
+    s.layers.forEach((l) => {
+      if (!seen.find((x) => x.id === l.id)) seen.push({ id: l.id, name: l.name, kind: "layer" });
+    })
+  );
+  layers.forEach((l) => {
+    if (!seen.find((x) => x.id === l.id)) seen.push({ id: l.id, name: l.name, kind: "layer" });
+  });
+  return [
+    ...seen,
+    { id: "chords", name: "Chords", kind: "chords" },
+    { id: "bass", name: "Bass", kind: "bass" },
+    { id: "drums", name: "Drums", kind: "drums" },
+  ];
+}
+
+// ---- lane headers (HTML, left of the canvas) ----
+document.addEventListener("click", (e) => {
+  const b = e.target.closest(".lane-mute");
+  if (b) toggleMute(b.dataset.track);
+});
+
+function renderStudio() {
+  if (!studioOpen) return;
+  const secs = studioSections();
+  const tracks = studioTracks();
+  const lh = $("laneHeaders");
+  lh.innerHTML =
+    '<div class="lh-spacer"></div>' +
+    tracks
+      .map(
+        (t) => `
+      <div class="lane-head" data-track="${t.id}">
+        <div class="lh-top"><span class="lh-name" title="${t.name}">${t.name}</span>
+          <button class="lane-mute ${mutes[t.id] ? "active" : ""}" data-track="${t.id}" title="Mute/unmute">M</button></div>
+        ${t.kind === "drums" ? "" : '<div class="inst-slot"></div>'}
+        <div class="vol-row"><input type="range" min="-40" max="6" step="1" value="0"><span class="vol-val"></span></div>
+      </div>`
+      )
+      .join("");
+  tracks.forEach((t) => {
+    const head = lh.querySelector(`.lane-head[data-track="${t.id}"]`);
+    if (!head) return;
+    if (t.kind !== "drums") {
+      const current = trackInstr[t.id] || (t.kind === "layer" ? getTrack(t.id)?.instrument : DEFAULTS[t.id]);
+      attachInstrumentSelect(head, t.id, current);
+    }
+    if (audioStarted) attachVolumeSlider(head, t.id);
+  });
+  if (!secs.length) {
+    $("studioEmpty").classList.remove("hidden");
+    $("tlScroll").classList.add("hidden");
+    $("editorPanel").classList.add("hidden");
+    return;
+  }
+  $("studioEmpty").classList.add("hidden");
+  $("tlScroll").classList.remove("hidden");
+  drawTimeline();
+  if (editor) renderEditor();
+}
+
+// ---- canvas timeline ----
+function rr(ctx, x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+
+function drawRegion(ctx, t, s, x, y, w, color) {
+  const pad = 3;
+  const rx = x + pad, rw = w - pad * 2, ry = y + 4, rh = LANE_H - 8;
+  let audio = null;
+  if (t.kind !== "layer") {
+    try { audio = ensureAudio(s.arrangement); } catch { return; }
+  }
+  if (t.kind === "drums") {
+    ctx.fillStyle = color + "18";
+    rr(ctx, rx, ry, rw, rh, 6); ctx.fill();
+    const rowH = rh / 3;
+    audio.drums.forEach((h) => {
+      const ri = h.drum === "hat" ? 0 : h.drum === "snare" ? 1 : 2;
+      const cx = rx + (Math.max(0, Math.min(h.step, 31)) / 32) * rw;
+      const cy = ry + ri * rowH + rowH / 2;
+      ctx.fillStyle = color;
+      rr(ctx, cx - 4, cy - 2.5, 8, 5, 2); ctx.fill();
+    });
+  } else if (t.kind === "chords") {
+    ctx.fillStyle = color + "18";
+    rr(ctx, rx, ry, rw, rh, 6); ctx.fill();
+    ctx.fillStyle = color;
+    ctx.font = "600 11px system-ui";
+    s.arrangement.progression.slice(0, 4).forEach((rn, i) => {
+      ctx.fillText(rn, rx + (i * rw) / 4 + 8, ry + rh / 2 + 4);
+    });
+  } else {
+    const notes = t.kind === "layer" ? s.layers.find((l) => l.id === t.id)?.notes || [] : audio.bass;
+    if (!notes.length) {
+      ctx.strokeStyle = "#2c3348";
+      rr(ctx, rx, ry, rw, rh, 6); ctx.stroke();
+      return;
+    }
+    ctx.fillStyle = color + "18";
+    rr(ctx, rx, ry, rw, rh, 6); ctx.fill();
+    const lo = Math.min(...notes.map((n) => n.midi)) - 1;
+    const hi = Math.max(...notes.map((n) => n.midi)) + 1;
+    ctx.fillStyle = color;
+    notes.forEach((n) => {
+      const nx = rx + (Math.max(0, Math.min(n.step, 31)) / 32) * rw;
+      const nw = Math.max(3, (Math.min(n.durationSteps, 32) / 32) * rw - 1);
+      const ny = ry + rh - 5 - ((n.midi - lo) / Math.max(1, hi - lo)) * (rh - 10);
+      rr(ctx, nx, ny, nw, 4, 2); ctx.fill();
+    });
+  }
+}
+
+function drawTimeline() {
+  const canvas = $("tlCanvas");
+  const secs = studioSections();
+  const tracks = studioTracks();
+  if (!canvas || !secs.length) return;
+  const dpr = window.devicePixelRatio || 1;
+  const secW = 2 * PX_PER_BAR;
+  const W = secs.length * secW;
+  const H = RULER_H + tracks.length * LANE_H;
+  canvas.width = W * dpr;
+  canvas.height = H * dpr;
+  canvas.style.width = W + "px";
+  canvas.style.height = H + "px";
+  const ctx = canvas.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, W, H);
+
+  tracks.forEach((t, i) => {
+    const y = RULER_H + i * LANE_H;
+    if (i % 2) {
+      ctx.fillStyle = "rgba(255,255,255,0.025)";
+      ctx.fillRect(0, y, W, LANE_H);
+    }
+    ctx.strokeStyle = "#232838";
+    ctx.beginPath();
+    ctx.moveTo(0, y + LANE_H);
+    ctx.lineTo(W, y + LANE_H);
+    ctx.stroke();
+  });
+
+  secs.forEach((s, i) => {
+    const x = i * secW;
+    const color = SECTION_COLORS[i % SECTION_COLORS.length];
+    ctx.fillStyle = color + "2e";
+    ctx.fillRect(x, 0, secW, RULER_H);
+    ctx.fillStyle = color;
+    ctx.font = "600 11px system-ui";
+    ctx.fillText(s.name, x + 24, 18);
+    ctx.fillStyle = "#8a93b2";
+    ctx.font = "10px system-ui";
+    for (let b = 0; b < 2; b++) {
+      ctx.fillText(String(i * 2 + b + 1), x + b * PX_PER_BAR + 6, 12);
+      ctx.strokeStyle = "#2c3348";
+      ctx.beginPath();
+      ctx.moveTo(x + b * PX_PER_BAR, 0);
+      ctx.lineTo(x + b * PX_PER_BAR, H);
+      ctx.stroke();
+    }
+    tracks.forEach((t, ti) => drawRegion(ctx, t, s, x, RULER_H + ti * LANE_H, secW, color));
+  });
+
+  const ph = $("playhead");
+  ph.style.height = H + "px";
+}
+
+// ruler click = seek; lane click = open editor
+$("tlCanvas").addEventListener("click", (e) => {
+  const canvas = $("tlCanvas");
+  const rect = canvas.getBoundingClientRect();
+  const x = e.clientX - rect.left;
+  const y = e.clientY - rect.top;
+  const secs = studioSections();
+  if (!secs.length) return;
+  const secW = 2 * PX_PER_BAR;
+  if (y < RULER_H) {
+    const secFloat = x / secW;
+    if (songMode && sections.length) {
+      const si = Math.max(0, Math.min(secs.length - 1, Math.floor(secFloat)));
+      Tone.Transport.seconds = 2 * si * STEPS * curStepDur;
+    } else if (sections.length) {
+      const si = Math.max(0, Math.min(sections.length - 1, Math.floor(secFloat)));
+      loadSection(sections[si].uid); // loop mode: jump = load + play that section
+    } else {
+      const loopDur = STEPS * curStepDur;
+      Tone.Transport.seconds = Math.max(0, Math.min(loopDur - 0.05, (x / (secs.length * secW)) * loopDur));
+    }
+    return;
+  }
+  const tracks = studioTracks();
+  const ti = Math.floor((y - RULER_H) / LANE_H);
+  const si = Math.max(0, Math.min(secs.length - 1, Math.floor(x / secW)));
+  const t = tracks[ti];
+  if (!t) return;
+  // loop mode: make sure the clicked section is what's actually playing
+  if (!songMode && sections.length && sections[si].uid !== loadedSectionUid) loadSection(sections[si].uid);
+  openEditor(t, si);
+});
+
+function positionPlayhead() {
+  if (!studioOpen) return;
+  const ph = $("playhead");
+  const secs = studioSections();
+  if (!secs.length || Tone.Transport.state !== "started") {
+    ph.classList.add("hidden");
+    return;
+  }
+  const secW = 2 * PX_PER_BAR;
+  const t = Tone.Transport.seconds;
+  let x;
+  if (songMode && sections.length) {
+    const sectionDur = STEPS * curStepDur;
+    const k = Math.floor(t / sectionDur);
+    const frac = (t - k * sectionDur) / sectionDur;
+    const si = Math.min(secs.length - 1, Math.max(0, Math.floor(k / 2)));
+    x = (si + frac) * secW;
+  } else if (sections.length) {
+    // loop playback: park the playhead on the section currently loaded, if any
+    const si = loadedSectionUid ? sections.findIndex((s) => s.uid === loadedSectionUid) : -1;
+    if (si < 0) { ph.classList.add("hidden"); return; }
+    const loopDur = STEPS * curStepDur;
+    x = (si + (t % loopDur) / loopDur) * secW;
+  } else {
+    const loopDur = STEPS * curStepDur;
+    x = ((t % loopDur) / loopDur) * secs.length * secW;
+  }
+  ph.classList.remove("hidden");
+  ph.style.left = x + "px";
+  const sc = $("tlScroll");
+  const view = sc.clientWidth;
+  if (x < sc.scrollLeft + 40 || x > sc.scrollLeft + view - 80) sc.scrollLeft = x - view * 0.4;
+}
+
+// ---- editor panel ----
+function openEditor(t, secIdx) {
+  editor = { trackId: t.id, kind: t.kind, secIdx };
+  renderEditor();
+}
+
+function closeEditor() {
+  editor = null;
+  const p = $("editorPanel");
+  if (p) {
+    p.classList.add("hidden");
+    p.innerHTML = "";
+  }
+}
+
+function editorSection() {
+  if (!editor) return null;
+  return studioSections().find((s) => s.idx === editor.secIdx) || null;
+}
+
+function renderEditor() {
+  const panel = $("editorPanel");
+  const sec = editorSection();
+  if (!editor || !sec) { closeEditor(); return; }
+  panel.classList.remove("hidden");
+  const layer = sec.layers.find((l) => l.id === editor.trackId);
+  const meta =
+    editor.kind === "layer"
+      ? { icon: "🎵", label: layer?.name || "Melody" }
+      : editor.kind === "drums"
+        ? { icon: "🥁", label: "Drums" }
+        : editor.kind === "bass"
+          ? { icon: "🎸", label: "Bass — follows the chords" }
+          : { icon: "🎹", label: "Chords" };
+  panel.innerHTML = `
+    <div class="editor-head">
+      <span class="editor-title">${meta.icon} ${meta.label} — ${sec.name}</span>
+      <span class="editor-tools">
+        ${sec.live ? "" : '<button class="btn" id="edRegen">🤖 Regenerate</button>'}
+        <button class="btn" id="edDup">⧉ Duplicate</button>
+        ${sec.live ? "" : '<button class="btn" id="edDel">🗑 Delete section</button>'}
+        <button class="btn" id="edClose">×</button>
+      </span>
+    </div>
+    <div class="editor-body"></div>`;
+  const body = panel.querySelector(".editor-body");
+  if (editor.kind === "layer" && layer) buildPianoRoll(body, editor.trackId, sec, layer);
+  else if (editor.kind === "drums") buildDrumGrid(body, sec);
+  else buildChordEditor(body, sec);
+  panel.querySelector("#edClose").addEventListener("click", closeEditor);
+  panel.querySelector("#edDup").addEventListener("click", () =>
+    sec.live ? saveCurrentAsSection() : duplicateSection(sec.idx)
+  );
+  const del = panel.querySelector("#edDel");
+  if (del) del.addEventListener("click", () => deleteSection(sec.idx));
+  const regen = panel.querySelector("#edRegen");
+  if (regen) regen.addEventListener("click", () => regenerateSection(sec.idx, regen));
+}
+
+// ---- piano roll (melody / layers) ----
+function scaleRowsFor(key, inst, notes) {
+  const [lo, hi] = RANGES[inst] || [48, 84];
+  const all = [];
+  for (let m = Math.max(24, lo); m <= Math.min(96, hi); m++) {
+    if (snapToScale(m, key) === m) all.push(m);
+  }
+  if (!all.length) return [60];
+  const mid = notes.length ? notes.reduce((s, n) => s + n.midi, 0) / notes.length : (lo + hi) / 2;
+  let ci = 0;
+  let best = Infinity;
+  all.forEach((m, i) => {
+    const d = Math.abs(m - mid);
+    if (d < best) { best = d; ci = i; }
+  });
+  const start = Math.max(0, Math.min(all.length - 15, ci - 7));
+  return all.slice(start, start + 15).reverse(); // highest row first
+}
+
+function buildPianoRoll(body, trackId, sec, layer) {
+  const key = parseKey(sec.arrangement.key);
+  const rows = scaleRowsFor(key, layer.instrument, layer.notes);
+  const W = 32 * CELL_W;
+  const H = rows.length * CELL_H;
+  body.innerHTML = `
+    <div class="roll-wrap">
+      <div class="roll-gutter">${rows.map((m) => `<span>${midiName(m)}</span>`).join("")}</div>
+      <div class="roll" style="width:${W}px;height:${H}px;--cw:${CELL_W}px;--ch:${CELL_H}px"></div>
+    </div>
+    <div class="roll-hint">click empty = add note · click note = delete · drag = pitch · drag right edge = length · everything is snapped to ${sec.arrangement.key}</div>`;
+  const roll = body.querySelector(".roll");
+  body.querySelector(".roll-gutter").style.height = H + "px";
+
+  let noteEls = [];
+  const sizeNote = (el, n) => {
+    const row = rows.indexOf(n.midi);
+    if (row < 0) return;
+    el.style.left = n.step * CELL_W + "px";
+    el.style.width = n.durationSteps * CELL_W - 2 + "px";
+    el.style.top = row * CELL_H + 1 + "px";
+  };
+  const render = () => {
+    noteEls.forEach((el) => el.remove());
+    noteEls = layer.notes.map((n, i) => {
+      const el = document.createElement("div");
+      el.className = "roll-note";
+      el.dataset.idx = i;
+      sizeNote(el, n);
+      roll.appendChild(el);
+      const rz = document.createElement("span");
+      rz.className = "rz";
+      el.appendChild(rz);
+      return el;
+    });
+  };
+  const commit = () => {
+    layer.notes.sort((a, b) => a.step - b.step);
+    layer.rawNotes = layer.notes.map((n) => ({ ...n }));
+    syncSectionToLive(sec.idx);
+    render();
+    rebuildTrackEvents(trackId);
+    drawTimeline();
+    updateCardInfo(trackId);
+  };
+  render();
+
+  let drag = null;
+  roll.addEventListener("pointerdown", (e) => {
+    const noteEl = e.target.closest(".roll-note");
+    const rect = roll.getBoundingClientRect();
+    if (!noteEl) {
+      const col = Math.floor((e.clientX - rect.left) / CELL_W);
+      const row = Math.floor((e.clientY - rect.top) / CELL_H);
+      if (col < 0 || col > 31 || row < 0 || row >= rows.length) return;
+      pushUndo();
+      layer.notes.push({ step: col, midi: rows[row], durationSteps: 2 });
+      previewNote(trackId, rows[row]);
+      commit();
+      return;
+    }
+    const idx = Number(noteEl.dataset.idx);
+    const n = layer.notes[idx];
+    if (!n) return;
+    const nrect = noteEl.getBoundingClientRect();
+    const mode = e.clientX > nrect.right - 10 ? "resize" : "move";
+    pushUndo();
+    drag = { idx, n, el: noteEl, mode, startX: e.clientX, startY: e.clientY, origDur: n.durationSteps, origRow: rows.indexOf(n.midi), moved: false, t0: performance.now() };
+    roll.setPointerCapture(e.pointerId);
+  });
+  roll.addEventListener("pointermove", (e) => {
+    if (!drag) return;
+    const dx = e.clientX - drag.startX;
+    const dy = e.clientY - drag.startY;
+    if (Math.abs(dx) > 3 || Math.abs(dy) > 3) drag.moved = true;
+    if (drag.mode === "resize") {
+      drag.n.durationSteps = Math.max(1, Math.min(32 - drag.n.step, drag.origDur + Math.round(dx / CELL_W)));
+    } else {
+      const row = Math.max(0, Math.min(rows.length - 1, drag.origRow - Math.round(dy / CELL_H)));
+      if (rows[row] !== drag.n.midi) {
+        drag.n.midi = rows[row];
+        previewNote(trackId, drag.n.midi);
+      }
+    }
+    sizeNote(drag.el, drag.n);
+  });
+  const finish = () => {
+    if (!drag) return;
+    const d = drag;
+    drag = null;
+    if (!d.moved && performance.now() - d.t0 < 350) layer.notes.splice(d.idx, 1);
+    commit();
+  };
+  roll.addEventListener("pointerup", finish);
+  roll.addEventListener("pointercancel", finish);
+}
+
+// ---- drum machine grid ----
+function buildDrumGrid(body, sec) {
+  const a = sec.arrangement;
+  const audio = ensureAudio(a);
+  if (!Array.isArray(a.drumOverrides)) a.drumOverrides = audio.drums.map((d) => ({ ...d }));
+  const rowsDef = [["hat", "Hat"], ["snare", "Snare"], ["kick", "Kick"]];
+  const has = (drum, step) => a.drumOverrides.some((h) => h.drum === drum && Math.round(h.step) === step);
+  body.innerHTML = `
+    <div class="drum-grid">${rowsDef
+      .map(
+        ([drum, label]) =>
+          `<span class="dg-label">${label}</span>` +
+          Array.from({ length: 32 }, (_, st) =>
+            `<button class="dg-cell ${drum} ${has(drum, st) ? "on" : ""}" data-drum="${drum}" data-step="${st}"></button>`
+          ).join("")
+      )
+      .join("")}</div>
+    <div class="roll-hint">click to toggle hits — pattern plays on the next pass · regenerating a section clears manual drum edits</div>`;
+  body.querySelector(".drum-grid").addEventListener("click", (e) => {
+    const cell = e.target.closest(".dg-cell");
+    if (!cell) return;
+    const drum = cell.dataset.drum;
+    const step = Number(cell.dataset.step);
+    pushUndo();
+    const i = a.drumOverrides.findIndex((h) => h.drum === drum && Math.round(h.step) === step);
+    if (i >= 0) a.drumOverrides.splice(i, 1);
+    else {
+      a.drumOverrides.push({ step, drum });
+      playDrum(drum, Tone.now() + 0.02);
+    }
+    cell.classList.toggle("on", i < 0);
+    a._audio.drums = a.drumOverrides.slice();
+    syncSectionToLive(sec.idx);
+    rebuildTrackEvents("drums");
+    drawTimeline();
+    updateCardInfo("drums");
+  });
+}
+
+// ---- chord editor (chords & bass lanes) ----
+function buildChordEditor(body, sec) {
+  const minor = parseKey(sec.arrangement.key).minor;
+  const options = minor ? ["i", "ii°", "III", "iv", "v", "V", "VI", "VII"] : ["I", "ii", "iii", "IV", "V", "vi", "vii°"];
+  body.innerHTML = `
+    <div class="chord-editor">${[0, 1, 2, 3]
+      .map(
+        (i) =>
+          `<label>Half-bar ${i + 1}<select class="inst-select chord-select" data-i="${i}">${options
+            .map((o) => `<option ${sec.arrangement.progression[i] === o ? "selected" : ""}>${o}</option>`)
+            .join("")}</select></label>`
+      )
+      .join("")}</div>
+    <div class="roll-hint">voicings, bass and drums follow automatically — changes apply on the next loop pass</div>`;
+  body.querySelector(".chord-editor").addEventListener("change", (e) => {
+    const sel = e.target.closest(".chord-select");
+    if (!sel) return;
+    pushUndo();
+    sec.arrangement.progression[Number(sel.dataset.i)] = sel.value;
+    delete sec.arrangement._audio;
+    ensureAudio(sec.arrangement);
+    syncSectionToLive(sec.idx);
+    rebuildTrackEvents("chords");
+    rebuildTrackEvents("bass");
+    drawTimeline();
+    updateCardInfo("chords");
+    updateCardInfo("bass");
+    status(`Chord ${Number(sel.dataset.i) + 1} → ${sel.value}`);
+  });
+}
+
+// ---- section tools ----
+function saveCurrentAsSection() {
+  if (!layers.length || !arrangement) { status("Nothing to save yet.", true); return; }
+  pushUndo();
+  sections.push(snapshotSection($("sectionName").value));
+  renderTimeline();
+  status("Saved the loop as a new section.");
+}
+
+function duplicateSection(secIdx) {
+  const s = sections[secIdx];
+  if (!s) return;
+  pushUndo();
+  const copy = JSON.parse(JSON.stringify(stripAudio(s.arrangement)));
+  sections.splice(secIdx + 1, 0, {
+    uid: "s" + Date.now() + Math.random().toString(36).slice(2, 6),
+    name: s.name + " copy",
+    layers: JSON.parse(JSON.stringify(s.layers)),
+    arrangement: copy,
+    instruments: { ...s.instruments },
+  });
+  if (songMode && sections.length) {
+    songOccurrences = sections.flatMap((x) => [x, x]);
+    if (Tone.Transport.state === "started") { stopPlayback(); playSong(songEndCb || undefined); }
+  }
+  closeEditor();
+  renderTimeline();
+  status("Section duplicated.");
+}
+
+function deleteSection(secIdx) {
+  pushUndo();
+  sections.splice(secIdx, 1);
+  if (!sections.length) {
+    stopPlayback();
+  } else if (songMode) {
+    songOccurrences = sections.flatMap((x) => [x, x]);
+    if (Tone.Transport.state === "started") { stopPlayback(); playSong(songEndCb || undefined); }
+  }
+  closeEditor();
+  renderTimeline();
+  status("Section deleted. (⌘Z to undo)");
+}
+
+async function regenerateSection(secIdx, btn) {
+  const s = sections[secIdx];
+  if (!s || regenBusy) return;
+  regenBusy = true;
+  btn.disabled = true;
+  status(`🤖 Regenerating “${s.name}”…`);
+  try {
+    const others = sections
+      .filter((x) => x !== s)
+      .map((x) => ({ name: x.name, progression: x.arrangement.progression, energy: x.arrangement.energy }));
+    const prompt = `You are a music producer. Song key: ${s.arrangement.key}, bpm: ${s.arrangement.bpm}.
+Existing sections: ${JSON.stringify(others)}
+Rewrite ONLY the "${s.name}" section. Its hummed layers: ${JSON.stringify(s.layers.map((l) => ({ instrument: l.instrument, notes: l.notes })))}
+Return ONLY JSON: {"progression": ["i", "VI", "III", "VII"], "groove": "pop", "energy": 2, "explanation": "one sentence"}
+Rules: "progression" = EXACTLY 4 roman numerals in the song key (one chord per half-bar), UPPER case = major triad, lower case = minor; "groove" from pop | lofi | hiphop | rock | ballad | jazz; "energy" 1-3. Make it fit the "${s.name}" role and contrast nicely with the other sections. Do NOT return chord/bass/drum notes.`;
+    let result;
+    try { result = await callGemini(prompt); } catch { result = await callGemini(prompt); }
+    const clean = normalizeArrangement({
+      key: s.arrangement.key,
+      progression: result.progression,
+      groove: result.groove,
+      bpm: s.arrangement.bpm,
+      energy: result.energy,
+    });
+    if (!clean) throw new Error("AI returned an unusable section.");
+    pushUndo();
+    s.arrangement = { ...stripAudio(s.arrangement), progression: clean.progression, groove: clean.groove, energy: clean.energy };
+    delete s.arrangement.drumOverrides;
+    ensureAudio(s.arrangement);
+    syncSectionToLive(secIdx);
+    rebuildTrackEvents("chords");
+    rebuildTrackEvents("bass");
+    rebuildTrackEvents("drums");
+    drawTimeline();
+    updateCardInfo("chords");
+    updateCardInfo("bass");
+    updateCardInfo("drums");
+    status(`“${s.name}” regenerated. (⌘Z to undo)`);
+    if (editor) renderEditor();
+  } catch (err) {
+    status(err.message || "Regeneration failed.", true);
+  } finally {
+    regenBusy = false;
+    if (btn && btn.isConnected) btn.disabled = false;
+  }
+}

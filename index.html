@@ -25,6 +25,10 @@
       <button id="addLayerBtn" class="btn" disabled>➕ Add a layer</button>
       <button id="stopBtn" class="btn" disabled>⏹ Stop</button>
       <span id="status" class="status">Click “Start audio” first.</span>
+      <span class="view-toggle">
+        <button id="viewBandBtn" class="btn view-btn active">🎚 Band</button>
+        <button id="viewStudioBtn" class="btn view-btn">🎛 Studio</button>
+      </span>
       <span class="master-vol">🔊 <input type="range" id="masterVol" min="-40" max="6" step="1" value="0" /><span id="masterVolVal">0dB</span></span>
     </section>
 
@@ -63,6 +67,21 @@
         <div class="card-body" id="drumInfo">—</div>
       </div>
     </section>
+
+    <section id="studio" class="studio hidden">
+      <p id="studioEmpty" class="timeline-empty">Nothing to show yet — hum a melody first.</p>
+      <div class="studio-body">
+        <div class="lane-headers" id="laneHeaders"></div>
+        <div class="tl-scroll" id="tlScroll">
+          <div class="tl-inner">
+            <canvas id="tlCanvas"></canvas>
+            <div id="playhead" class="playhead hidden"></div>
+          </div>
+        </div>
+      </div>
+      <div id="editorPanel" class="editor hidden"></div>
+    </section>
+
     <section class="songbar">
       <label class="toggle"><input type="checkbox" id="autoTune" checked /> ✨ Auto-tune</label>
       <select id="sectionName" class="inst-select section-select">
