@@ -15,6 +15,7 @@ let audioStarted = false;
 let recording = false;
 let melody = []; // [{step, midi, durationSteps}]
 let arrangement = null;
+let workingModel = null; // first Gemini model that responded
 let parts = {}; // Tone.Part per track
 let synthBank = {};
 let mutes = { melody: false, chords: false, bass: false, drums: false };
@@ -135,6 +136,7 @@ async function hum() {
     $("melodyNotes").textContent = melody.map((n) => midiName(n.midi)).join(" · ");
     status(`Got ${melody.length} notes. Sending to the AI…`);
     setStage("ai");
+    play({ chords: [], bass: [], drums: [] }); // hear your melody immediately while the AI works
     await arrange(); // initial arrangement, no mood
   } catch (err) {
     if (err.name === "NotAllowedError" || err.name === "NotFoundError") {
@@ -192,25 +194,43 @@ async function callGemini(prompt) {
     throw new Error("Add your Gemini API key to js/config.js first.");
   }
   // Try models in order; fall back if one doesn't exist for this key.
-  const MODELS = ["gemini-flash-latest", "gemini-2.5-flash", "gemini-3.5-flash-lite"];
+  // Lite/fast models first; remember the one that works so later calls skip the fallbacks.
+  const ALL = ["gemini-2.5-flash-lite", "gemini-flash-lite-latest", "gemini-2.5-flash", "gemini-flash-latest"];
+  const MODELS = workingModel ? [workingModel, ...ALL.filter((m) => m !== workingModel)] : ALL;
   let lastErr = "";
   for (const model of MODELS) {
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${key}`;
-    const res = await fetch(url, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        contents: [{ parts: [{ text: prompt }] }],
-        generationConfig: { responseMimeType: "application/json", temperature: 0.9 },
-      }),
-    });
+    const send = (noThinking) =>
+      fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          contents: [{ parts: [{ text: prompt }] }],
+          generationConfig: {
+            responseMimeType: "application/json",
+            temperature: 0.9,
+            maxOutputTokens: 2048,
+            // "thinking" makes Gemini reason silently before answering — slow. Turn it off.
+            ...(noThinking ? { thinkingConfig: { thinkingBudget: 0 } } : {}),
+          },
+        }),
+      });
+    const t0 = performance.now();
+    let res = await send(true);
+    if (res.status === 400) res = await send(false); // model doesn't accept thinkingBudget 0
     if (!res.ok) {
       const body = await res.text();
       lastErr = `Gemini ${model} error ${res.status}: ${body.slice(0, 200)}`;
       console.error("[SoloBand]", lastErr);
-      if (res.status === 404) continue; // model not available, try next
+      // 404 = model missing; 429/500/503 = busy/overloaded -> try the next model
+      if ([404, 429, 500, 503].includes(res.status)) {
+        if (workingModel === model) workingModel = null;
+        continue;
+      }
       throw new Error(lastErr);
     }
+    workingModel = model;
+    console.log(`[SoloBand] ${model} answered in ${Math.round(performance.now() - t0)}ms`);
     const data = await res.json();
     let text = data?.candidates?.[0]?.content?.parts?.[0]?.text || "";
     text = text.replace(/^```(json)?/i, "").replace(/```$/, "").trim();
