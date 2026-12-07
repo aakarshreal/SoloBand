@@ -442,20 +442,23 @@ async function hum() {
     recording = false; // mic is done; don't block other recording (air guitar, layers) while the AI thinks
     setRecordingUI(false);
     if (notes.length === 0) return;
-    if (layers[0]) {
-      layers[0].notes = notes; // re-hum keeps the chosen instrument
-      layers[0].rawNotes = notes.map((n) => ({ ...n }));
+    // the melody is always the layer with id "melody" (air guitar or extra hums may already exist)
+    let mel = getTrack("melody");
+    if (mel) {
+      mel.notes = notes; // re-hum keeps the chosen instrument
+      mel.rawNotes = notes.map((n) => ({ ...n }));
     } else {
-      layers[0] = {
+      mel = {
         id: "melody",
         name: "Melody",
         notes,
         rawNotes: notes.map((n) => ({ ...n })),
         instrument: $("card-melody")?.querySelector(".inst-select")?.value || DEFAULTS.melody,
       };
-      trackInstr.melody = layers[0].instrument;
+      layers.unshift(mel); // keep the melody first, alongside any air guitar / layers
+      trackInstr.melody = mel.instrument;
     }
-    syncLayerToSections(layers[0]);
+    syncLayerToSections(mel);
     updateCardInfo("melody");
     status(`Got ${notes.length} notes. Playing them back while the AI works…`);
     setStage("ai");
@@ -1451,7 +1454,7 @@ function undo() {
     if (!voices[id] || voices[id].instrument !== inst) setInstrument(id, inst);
   });
   Object.keys(parts).forEach(rebuildTrackEvents);
-  if (layers[0]) updateCardInfo("melody");
+  if (getTrack("melody")) updateCardInfo("melody");
   ["chords", "bass", "drums"].forEach(updateCardInfo);
   if (arrangement) $("keyLabel").textContent = arrangement.key || "";
   layers.forEach((l) => updateCardInfo(l.id));
