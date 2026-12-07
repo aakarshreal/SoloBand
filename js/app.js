@@ -157,7 +157,24 @@ function defaultDbFor(trackId) {
 function outputFor(trackId) {
   if (trackId === "chords") return chordsFilter;
   if (trackId === "bass" || trackId === "drums") return masterVol;
+  if (trackId === "air") return airOutput(); // overdriven rock chain
   return melodyVerb; // hummed layers get the space
+}
+
+// air-guitar signal chain: tube-ish drive, tight low end, presence boost —
+// gives strums the saturated, resonant electric-guitar feel
+let airFx = null;
+function airOutput() {
+  if (!airFx) {
+    const drive = new Tone.Distortion({ distortion: 0.42, oversample: "2x" });
+    const shape = new Tone.Filter(150, "highpass");
+    const bite = new Tone.Filter({ type: "peaking", frequency: 2400, Q: 1.2, gain: 4 });
+    drive.connect(shape);
+    shape.connect(bite);
+    bite.connect(masterVol);
+    airFx = drive;
+  }
+  return airFx;
 }
 
 function getTrackVol(trackId) {
@@ -1725,8 +1742,74 @@ function drawTimeline() {
   ph.style.height = H + "px";
 }
 
+// ---- drag sections on the ruler: drag left/right = reorder, drag past the end = repeat it ----
+let secDrag = null;
+let secDragEndedAt = 0;
+
+$("tlCanvas").addEventListener("pointerdown", (e) => {
+  if (!sections.length) return;
+  const rect = $("tlCanvas").getBoundingClientRect();
+  const x = e.clientX - rect.left;
+  const y = e.clientY - rect.top;
+  if (y >= RULER_H) return; // only the section-name strip is draggable
+  const si = Math.floor(x / (2 * PX_PER_BAR));
+  if (si < 0 || si >= sections.length) return;
+  secDrag = { si, startX: x, moved: false, undone: false };
+  try { $("tlCanvas").setPointerCapture(e.pointerId); } catch {}
+});
+
+$("tlCanvas").addEventListener("pointermove", (e) => {
+  if (!secDrag) return;
+  const rect = $("tlCanvas").getBoundingClientRect();
+  const x = e.clientX - rect.left;
+  if (Math.abs(x - secDrag.startX) > 6) secDrag.moved = true;
+  if (!secDrag.moved) return;
+  const target = Math.floor(x / (2 * PX_PER_BAR));
+  const n = sections.length;
+  if (target === secDrag.si) return;
+  if (!secDrag.undone) { pushUndo(); secDrag.undone = true; }
+  if (target >= n) {
+    // dragged out past the end: the section repeats there (song grows)
+    const copy = JSON.parse(JSON.stringify(stripAudio(sections[secDrag.si].arrangement)));
+    sections.push({
+      uid: "s" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
+      name: sections[secDrag.si].name,
+      layers: JSON.parse(JSON.stringify(sections[secDrag.si].layers)),
+      arrangement: copy,
+    });
+    secDrag.si = sections.length - 1;
+  } else {
+    const t = Math.max(0, Math.min(n - 1, target));
+    const [s] = sections.splice(secDrag.si, 1);
+    sections.splice(t, 0, s);
+    secDrag.si = t;
+  }
+  renderTimeline();
+  drawTimeline();
+});
+
+function endSecDrag() {
+  const d = secDrag;
+  secDrag = null;
+  if (!d || !d.moved) return;
+  secDragEndedAt = performance.now();
+  if (songMode && sections.length) {
+    songOccurrences = sections.flatMap((s) => [s, s]);
+    if (Tone.Transport.state === "started") {
+      stopPlayback();
+      playSong(songEndCb || undefined);
+    }
+  }
+  renderTimeline();
+  drawTimeline();
+  status("Song updated — drag a section's name to move it, or past the end to repeat it. (⌘Z to undo)");
+}
+$("tlCanvas").addEventListener("pointerup", endSecDrag);
+$("tlCanvas").addEventListener("pointercancel", endSecDrag);
+
 // ruler click = seek; lane click = open editor
 $("tlCanvas").addEventListener("click", (e) => {
+  if (performance.now() - secDragEndedAt < 350) return; // a drag just ended here, not a click
   const canvas = $("tlCanvas");
   const rect = canvas.getBoundingClientRect();
   const x = e.clientX - rect.left;
@@ -1750,7 +1833,9 @@ $("tlCanvas").addEventListener("click", (e) => {
   }
   const tracks = studioTracks();
   const ti = Math.floor((y - RULER_H) / LANE_H);
-  const si = Math.max(0, Math.min(secs.length - 1, Math.floor(x / secW)));
+  // the live loop pseudo-section has idx -1; clamping to 0 would open an editor
+  // for a section that doesn't exist and close it instantly
+  const si = secs[0].live ? -1 : Math.max(0, Math.min(secs.length - 1, Math.floor(x / secW)));
   const t = tracks[ti];
   if (!t) return;
   // loop mode: make sure the clicked section is what's actually playing
@@ -2244,11 +2329,12 @@ export const AirAPI = {
     await setInstrument("air", "guitar-electric");
     return voices.air || null;
   },
-  jamTrigger(notes, dur = 0.8) {
+  jamTrigger(notes, dur = 1.6) {
     if (!audioStarted) return;
     const list = (Array.isArray(notes) ? notes : [notes]).filter((m) => typeof m === "number");
     if (!list.length) return;
     if (!voices.air) setInstrument("air", trackInstr.air || "guitar-electric"); // gives a synth voice instantly, sampler when loaded
+    if (voices.air?.release !== undefined) voices.air.release = 1.4; // let the chord ring out
     // quick low-to-high roll — reads as a strummed chord, not a block
     const t0 = Tone.now() + 0.01;
     list.forEach((m, i) => voices.air?.trigger(t0 + i * 0.012, [midiName(m)], dur));

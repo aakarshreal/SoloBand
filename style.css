@@ -204,6 +204,7 @@ main { max-width: 960px; margin: 0 auto; display: grid; gap: 16px; }
 }
 
 .timeline-empty { color: var(--dim); font-size: 0.85rem; }
+.tl-hint { color: var(--dim); font-size: 0.78rem; margin: 6px 0 0; }
 
 .tl-block {
   display: flex;
