@@ -1402,6 +1402,7 @@ $("downloadBtn").addEventListener("click", downloadSong);
 let studioOpen = false;
 let editor = null; // {trackId, kind: 'layer'|'chords'|'bass'|'drums', secIdx}
 let loadedSectionUid = null; // which timeline section the loop-mode playhead follows
+let activeRollKeyHandler = null; // ⌫-deletes-selected listener of the open piano roll
 let regenBusy = false;
 const undoStack = [];
 const RULER_H = 26;
@@ -1799,6 +1800,10 @@ function openEditor(t, secIdx) {
 
 function closeEditor() {
   editor = null;
+  if (activeRollKeyHandler) {
+    window.removeEventListener("keydown", activeRollKeyHandler);
+    activeRollKeyHandler = null;
+  }
   const p = $("editorPanel");
   if (p) {
     p.classList.add("hidden");
@@ -1879,11 +1884,15 @@ function buildPianoRoll(body, trackId, sec, layer) {
       <div class="roll-gutter">${rows.map((m) => `<span>${midiName(m)}</span>`).join("")}</div>
       <div class="roll" style="width:${W}px;height:${H}px;--cw:${CELL_W}px;--ch:${CELL_H}px"></div>
     </div>
-    <div class="roll-hint">click empty = add note · click note = delete · drag = pitch · drag right edge = length · everything is snapped to ${sec.arrangement.key}</div>`;
+    <div class="roll-hint">click empty = add · click note = select · drag = move (pitch & time) · drag right edge = length · double-click or ⌫ = delete · snapped to ${sec.arrangement.key}</div>`;
   const roll = body.querySelector(".roll");
   body.querySelector(".roll-gutter").style.height = H + "px";
 
   let noteEls = [];
+  let selNote = null;
+  const applySel = () => {
+    noteEls.forEach((el) => el.classList.toggle("sel", layer.notes[Number(el.dataset.idx)] === selNote));
+  };
   const sizeNote = (el, n) => {
     const row = rows.indexOf(n.midi);
     if (row < 0) return;
@@ -1904,15 +1913,24 @@ function buildPianoRoll(body, trackId, sec, layer) {
       el.appendChild(rz);
       return el;
     });
+    applySel();
   };
   const commit = () => {
-    layer.notes.sort((a, b) => a.step - b.step);
+    layer.notes.sort((a, b) => a.step - b.step || a.midi - b.midi);
     layer.rawNotes = layer.notes.map((n) => ({ ...n }));
     syncSectionToLive(sec.idx);
     render();
     rebuildTrackEvents(trackId);
     drawTimeline();
     updateCardInfo(trackId);
+  };
+  const deleteNote = (n) => {
+    const i = layer.notes.indexOf(n);
+    if (i < 0) return;
+    pushUndo();
+    layer.notes.splice(i, 1);
+    if (selNote === n) selNote = null;
+    commit();
   };
   render();
 
@@ -1925,18 +1943,25 @@ function buildPianoRoll(body, trackId, sec, layer) {
       const row = Math.floor((e.clientY - rect.top) / CELL_H);
       if (col < 0 || col > 31 || row < 0 || row >= rows.length) return;
       pushUndo();
-      layer.notes.push({ step: col, midi: rows[row], durationSteps: 2 });
-      previewNote(trackId, rows[row]);
+      const n = { step: col, midi: rows[row], durationSteps: 2 };
+      layer.notes.push(n);
+      selNote = n;
+      previewNote(trackId, n.midi);
       commit();
+      // the fresh element (indices changed in render) — drag it straight away
+      const el = noteEls[layer.notes.indexOf(n)];
+      drag = { n, el, mode: "move", startX: e.clientX, startY: e.clientY, origStep: n.step, origDur: n.durationSteps, origRow: rows.indexOf(n.midi), moved: false, fromCreate: true };
+      roll.setPointerCapture(e.pointerId);
       return;
     }
-    const idx = Number(noteEl.dataset.idx);
-    const n = layer.notes[idx];
+    const n = layer.notes[Number(noteEl.dataset.idx)];
     if (!n) return;
+    selNote = n;
+    applySel();
     const nrect = noteEl.getBoundingClientRect();
     const mode = e.clientX > nrect.right - 10 ? "resize" : "move";
     pushUndo();
-    drag = { idx, n, el: noteEl, mode, startX: e.clientX, startY: e.clientY, origDur: n.durationSteps, origRow: rows.indexOf(n.midi), moved: false, t0: performance.now() };
+    drag = { n, el: noteEl, mode, startX: e.clientX, startY: e.clientY, origStep: n.step, origDur: n.durationSteps, origRow: rows.indexOf(n.midi), moved: false, fromCreate: false };
     roll.setPointerCapture(e.pointerId);
   });
   roll.addEventListener("pointermove", (e) => {
@@ -1947,6 +1972,8 @@ function buildPianoRoll(body, trackId, sec, layer) {
     if (drag.mode === "resize") {
       drag.n.durationSteps = Math.max(1, Math.min(32 - drag.n.step, drag.origDur + Math.round(dx / CELL_W)));
     } else {
+      const step = Math.max(0, Math.min(32 - drag.origDur, drag.origStep + Math.round(dx / CELL_W)));
+      if (step !== drag.n.step) drag.n.step = step;
       const row = Math.max(0, Math.min(rows.length - 1, drag.origRow - Math.round(dy / CELL_H)));
       if (rows[row] !== drag.n.midi) {
         drag.n.midi = rows[row];
@@ -1959,11 +1986,29 @@ function buildPianoRoll(body, trackId, sec, layer) {
     if (!drag) return;
     const d = drag;
     drag = null;
-    if (!d.moved && performance.now() - d.t0 < 350) layer.notes.splice(d.idx, 1);
-    commit();
+    if (d.moved || d.fromCreate) commit(); // a plain click on an existing note only selects it
   };
   roll.addEventListener("pointerup", finish);
   roll.addEventListener("pointercancel", finish);
+
+  roll.addEventListener("dblclick", (e) => {
+    const noteEl = e.target.closest(".roll-note");
+    if (!noteEl) return;
+    const n = layer.notes[Number(noteEl.dataset.idx)];
+    if (n) deleteNote(n);
+  });
+
+  // ⌫ deletes the selected note (until the panel closes or another roll takes over)
+  if (activeRollKeyHandler) window.removeEventListener("keydown", activeRollKeyHandler);
+  activeRollKeyHandler = (e) => {
+    if (!selNote) return;
+    if (e.key !== "Delete" && e.key !== "Backspace") return;
+    const tag = document.activeElement?.tagName;
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+    e.preventDefault();
+    deleteNote(selNote);
+  };
+  window.addEventListener("keydown", activeRollKeyHandler);
 }
 
 // ---- drum machine grid ----
@@ -2166,6 +2211,24 @@ function addAirGuitarLayer(notes) {
   status("🎸 Air guitar layer added — it now plays in the loop, sections, song and download.");
 }
 
+// electric-guitar voicing for an air-guitar strum: root, fifth, octave and a
+// key-snapped third on top (power chord + color) — everything stays in scale
+function airChordFor(rootMidi) {
+  let pcs;
+  if (arrangement?.key) {
+    const key = parseKey(arrangement.key);
+    const scale = key.minor ? [0, 2, 3, 5, 7, 8, 10] : [0, 2, 4, 5, 7, 9, 11];
+    pcs = new Set(scale.map((s) => (key.pc + s) % 12));
+  } else {
+    pcs = new Set([0, 3, 5, 7, 10]); // C minor pentatonic default, matches the zones
+  }
+  const snapDown = (m) => {
+    while (!pcs.has(((m % 12) + 12) % 12)) m--;
+    return m;
+  };
+  return [rootMidi, snapDown(rootMidi + 7), rootMidi + 12, snapDown(rootMidi + 16)];
+}
+
 export const AirAPI = {
   REC: { bpm: BPM, steps: STEPS, stepDur: STEP_DUR },
   isReady: () => audioStarted,
@@ -2175,15 +2238,20 @@ export const AirAPI = {
     setRecordingUI(on);
   },
   scaleZones: airZoneNotes,
+  chordFor: airChordFor,
   async ensureVoice() {
     if (!audioStarted) return null;
     await setInstrument("air", "guitar-electric");
     return voices.air || null;
   },
-  jamTrigger(midi, dur = 0.8) {
+  jamTrigger(notes, dur = 0.8) {
     if (!audioStarted) return;
+    const list = (Array.isArray(notes) ? notes : [notes]).filter((m) => typeof m === "number");
+    if (!list.length) return;
     if (!voices.air) setInstrument("air", trackInstr.air || "guitar-electric"); // gives a synth voice instantly, sampler when loaded
-    voices.air?.trigger(Tone.now() + 0.01, [midiName(midi)], dur);
+    // quick low-to-high roll — reads as a strummed chord, not a block
+    const t0 = Tone.now() + 0.01;
+    list.forEach((m, i) => voices.air?.trigger(t0 + i * 0.012, [midiName(m)], dur));
   },
   // stops the loop the same way hum recording does; returns true if something was playing
   stopForRecord() {

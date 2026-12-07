@@ -485,13 +485,14 @@ function trackStrum(palm, now, canTrigger) {
 }
 
 function strum() {
-  if (zone < 0) zone = 0; // no fret hand seen yet: play the root
+  if (zone < 0) zone = 0; // no fret hand seen yet: play the root chord
   flashStrum();
   const notes = AirAPI.scaleZones();
-  const midi = notes[zone];
-  if (midi === undefined) return;
-  AirAPI.jamTrigger(midi);
-  if (recording) recStrums.push({ t: performance.now() - recT0, midi });
+  const root = notes[zone];
+  if (root === undefined) return;
+  const chord = AirAPI.chordFor(root); // full voicing, not a single note
+  AirAPI.jamTrigger(chord);
+  if (recording) chord.forEach((midi) => recStrums.push({ t: performance.now() - recT0, midi }));
 }
 
 function flashStrum() {
@@ -540,18 +541,19 @@ async function startAirRecording() {
     await sleep(totalMs + 50);
     recording = false;
 
-    const byStep = new Map();
+    const byKey = new Map();
     recStrums.forEach((s) => {
       const step = Math.max(0, Math.min(steps - 1, Math.round(s.t / (stepDur * 1000))));
-      if (!byStep.has(step)) byStep.set(step, { step, midi: s.midi, durationSteps: 2 });
+      const k = step + ":" + s.midi; // chord strums add several notes per step — keep them all
+      if (!byKey.has(k)) byKey.set(k, { step, midi: s.midi, durationSteps: 2 });
     });
-    const notes = [...byStep.values()].sort((a, b) => a.step - b.step);
+    const notes = [...byKey.values()].sort((a, b) => a.step - b.step || a.midi - b.midi);
     if (!notes.length) {
       airStatus("No strums caught — try again, strum a bit harder.", true);
       return;
     }
     AirAPI.addLayer(notes);
-    airStatus(`Added ${notes.length} strums as the “Air guitar” layer. Keep jamming!`);
+    airStatus(`Added ${notes.length} notes as the “Air guitar” layer. Keep jamming!`);
   } finally {
     recording = false;
     AirAPI.setBusy(false);

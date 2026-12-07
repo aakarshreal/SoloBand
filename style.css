@@ -463,3 +463,8 @@ main { max-width: 960px; margin: 0 auto; display: grid; gap: 16px; }
   z-index: 1000;
 }
 .air-panel video, .air-panel canvas { max-width: 100%; }
+
+.roll-note.sel {
+  background: var(--accent-2);
+  box-shadow: 0 0 0 2px #fff, 0 0 10px rgba(34, 211, 238, 0.7);
+}
